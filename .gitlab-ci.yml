@@ -1,0 +1,21 @@
+# Quick checks only. The full tests (test/run.sh, test/fault_injection/run.sh)
+# take much longer: run them locally before merging changes to the collector.
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
+
+default:
+  # the oldest version shard.yml allows
+  image: crystallang/crystal:1.22.3
+  interruptible: true
+  timeout: 10 minutes
+
+format:
+  script: crystal tool format --check src spec test bench
+
+specs: # `spec` is a reserved word
+  script: crystal spec

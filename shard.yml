@@ -1,0 +1,17 @@
+# The shard is named "gc" so the prelude's require "gc"
+# picks up this shard without additional configuration
+name: gc
+version: 0.1.0
+
+authors:
+  - David Keller <davidkeller@tuta.io>
+
+description: Gangue — an Immix-family garbage collector for Crystal, written in Crystal; a drop-in replacement for the stdlib's Boehm GC
+
+homepage: https://gitlab.com/quasicrystal/gc
+repository: https://gitlab.com/quasicrystal/gc
+
+crystal: '>= 1.22.3'
+
+# Parts of src/ come from Crystal's standard library, see NOTICE.md
+license: MIT AND Apache-2.0 WITH Swift-exception
