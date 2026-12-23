@@ -653,8 +653,9 @@ module GC::Immix
     # which other threads only use with the lock: the world may run again.
     # Blocks free for `DISCARD_AGE` collections return to the OS in runs; they
     # read as zero, so needn't be cleared on reuse. So do the pages in the holes
-    # of sparse recyclable blocks that weren't used for as long.
-    def rebuild_lists(aging : Bool = true) : Nil
+    # of sparse recyclable blocks that weren't used for as long. With *release*,
+    # all of these go back now.
+    def rebuild_lists(aging : Bool = true, release : Bool = false) : Nil
       @atomic_live_granules = 0_u64
       @dirty_head = 0_u32
       @clean_head = 0_u32
@@ -670,10 +671,15 @@ module GC::Immix
         inf = info(block)
         state = inf.value.state
 
-        if state.free?
-          age = inf.value.free_age
-          age &+= 1 if aging && age < UInt8::MAX
-          dirty = inf.value.dirty?
+        if state.free? || inf.value.live_granules == 0
+          age = 0_u8
+          dirty = true
+          if state.free?
+            age = inf.value.free_age
+            age &+= 1 if aging && age < UInt8::MAX
+            dirty = inf.value.dirty?
+          end
+          age = DISCARD_AGE.to_u8 if release && age < DISCARD_AGE
           if dirty && age >= DISCARD_AGE
             if discard_first != block &+ 1
               discard(discard_first, discard_stop)
@@ -684,15 +690,18 @@ module GC::Immix
             inf.value.discarded = true
           end
           push_free(block, dirty, age)
-        elsif inf.value.live_granules == 0
-          push_free(block, dirty: true, age: 0_u8)
         else
           @atomic_live_granules &+= inf.value.live_granules if inf.value.atomic?
           if state.recyclable?
-            if aging && inf.value.free_age < UInt8::MAX
-              age = inf.value.free_age &+ 1
+            age = inf.value.free_age
+            # (the collection that made it recyclable counts as well)
+            if release && age <= DISCARD_AGE
+              age = DISCARD_AGE.to_u8 &+ 1
+            elsif aging && age < UInt8::MAX
+              age &+= 1
+            end
+            if age != inf.value.free_age
               inf.value.free_age = age
-              # (the collection that made it recyclable counts as well)
               discard_holes(block) if age == DISCARD_AGE &+ 1 && inf.value.hole_granules >= DISCARD_HOLE_GRANULES
             end
             index = (inf.value.atomic? ? HOLE_CLASSES : 0) &+ inf.value.hole_class

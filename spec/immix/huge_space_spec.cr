@@ -109,6 +109,19 @@ describe GC::Immix::HugeSpace do
     huge.verify
   end
 
+  it "returns memory kept for reuse at once if asked to" do
+    huge = new_huge
+    a = huge.alloc(mib(2), false, 0_u64)
+    b = huge.alloc(mib(2), false, 0_u64)
+    huge.mark(b)
+    huge.sweep
+    huge.trim(UInt64::MAX, false, release: true)
+    huge.cached_bytes.should eq(0_u64)
+    huge.dirty_bytes.should eq(mib(2))
+    a.value.dirty.should eq(0_u64)
+    huge.verify
+  end
+
   it "fills the gap before an aligned slot with smaller slots" do
     huge = new_huge
     a = huge.alloc(mib(2), false, 0_u64)  # 8 MiB slot at 0

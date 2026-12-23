@@ -283,14 +283,16 @@ module GC::Immix
     # Discards memory kept for reuse that stayed unused for `DISCARD_AGE`
     # aging collections (if *aging*), and as much more as needed to stay
     # within *budget* bytes (the allocation volume until the next collection)
-    # or `MIN_CACHE`.
-    def trim(budget : UInt64, aging : Bool) : Nil
+    # or `MIN_CACHE`. With *release*, discards all of it.
+    def trim(budget : UInt64, aging : Bool, release : Bool = false) : Nil
       budget = Math.max(budget, MIN_CACHE)
       i = 0_u32
       while i < @count
         s = slot(i)
         room = s.value.dirty &- s.value.size # past the object (all if free)
-        if room > 0 && aging
+        if room > 0 && release
+          discard(s)
+        elsif room > 0 && aging
           age = s.value.age
           age &+= 1 if age < UInt8::MAX
           s.value.age = age

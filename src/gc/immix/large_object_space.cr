@@ -22,6 +22,9 @@ module GC::Immix
     property flags : UInt8
     # Collections a free run has stayed dirty (see `age_free_runs`).
     property age : UInt8
+    # Whether huge pages were requested for the huge page that starts here (see
+    # `LargeObjectSpace#request_huge_pages`).
+    property? huge : Bool
     property count : UInt32
     # Free list links, as page index + 1 (0 = none).
     property next : UInt32
@@ -31,6 +34,7 @@ module GC::Immix
       @kind = PageKind::Unused
       @flags = 0_u8
       @age = 0_u8
+      @huge = false
       @count = @next = @prev = 0_u32
     end
   end
@@ -52,12 +56,19 @@ module GC::Immix
     # the next allocations fault the same pages back in).
     DISCARD_PAGES = 16_u32
 
+    # Objects of at least this many pages (128 KiB) request huge pages. Smaller
+    # ones are often I/O buffers whose memory is hardly touched: with 1000 idle
+    # connections, huge pages would make all of it resident.
+    HUGE_PAGE_OBJECT_PAGES = 32_u32
+    PAGES_PER_HUGE_PAGE    = (HUGE_PAGE_SIZE >> PAGE_SHIFT).to_u32!
+
     getter base : UInt8*
     getter max_pages : UInt32
     getter top : UInt32
     # Bytes of live atomic objects after the last sweep.
     getter atomic_live_bytes : UInt64
 
+    @huge_pages : Bool
     @committed_pages : UInt32
     @entries : Region
     @free_heads : StaticArray(UInt32, CLASSES)
@@ -67,13 +78,15 @@ module GC::Immix
       @max_pages = 0_u32
       @top = 1_u32
       @atomic_live_bytes = 0_u64
+      @huge_pages = false
       @committed_pages = 1_u32
       @entries = Region.new
       @free_heads = StaticArray(UInt32, CLASSES).new(0_u32)
     end
 
-    def setup(base : UInt8*, size : UInt64) : Bool
+    def setup(base : UInt8*, size : UInt64, huge_pages : Bool = false) : Bool
       initialize
+      @huge_pages = huge_pages
       @base = base
       @max_pages = (size >> PAGE_SHIFT).to_u32!
       # page 0 (never used) must have a readable entry
@@ -139,6 +152,7 @@ module GC::Immix
         e.value.count = i
         i &+= 1
       end
+      request_huge_pages(page, pages) if @huge_pages && pages >= HUGE_PAGE_OBJECT_PAGES
       {page, clean}
     end
 
@@ -186,8 +200,23 @@ module GC::Immix
         i &+= 1
       end
       head.value.count = pages
+      request_huge_pages(page, pages) if @huge_pages && pages >= HUGE_PAGE_OBJECT_PAGES
 
       {true, clean}
+    end
+
+    # Requests huge pages for the memory around the object at *page*, once for
+    # each huge page (more often if the top of the space was given back since).
+    private def request_huge_pages(page : UInt32, pages : UInt32) : Nil
+      first = Math.max(page & ~(PAGES_PER_HUGE_PAGE &- 1), (HUGE_PAGE_START >> PAGE_SHIFT).to_u32!)
+      while first < page &+ pages
+        e = entry(first)
+        unless e.value.huge?
+          e.value.huge = true
+          OS.use_huge_pages(page_address(first), HUGE_PAGE_SIZE.to_u64)
+        end
+        first &+= PAGES_PER_HUGE_PAGE
+      end
     end
 
     def free(page : UInt32) : Nil
@@ -262,9 +291,9 @@ module GC::Immix
     end
 
     # Ages the dirty free runs, discards those that stayed free for
-    # `DISCARD_AGE` collections, and gives a clean run at the top back. Needs the
-    # lock, but not a stopped world.
-    def age_free_runs : Nil
+    # `DISCARD_AGE` collections (with *release*, all of them), and gives a clean
+    # run at the top back. Needs the lock, but not a stopped world.
+    def age_free_runs(release : Bool = false) : Nil
       cls = 0
       while cls < CLASSES
         link = @free_heads[cls]
@@ -276,7 +305,7 @@ module GC::Immix
           pages = e.value.count
           age = e.value.age
           age &+= 1 if age < UInt8::MAX
-          if age < DISCARD_AGE || pages < DISCARD_PAGES
+          if (age < DISCARD_AGE && !release) || pages < DISCARD_PAGES
             e.value.age = age
             next
           end

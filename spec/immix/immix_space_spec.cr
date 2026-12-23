@@ -326,6 +326,30 @@ describe GC::Immix::ImmixSpace do
     space.pop_free(false, 0).should eq(other)
   end
 
+  it "returns free blocks and the holes of sparse ones at once if asked to" do
+    space = new_space
+    allocator = GC::Immix::Allocator.new(true)
+    dead, sparse = Array.new(2) do
+      allocator.take_free_block(pointerof(space), 0).should be_true
+      ptr = allocator.try_alloc(64)
+      space.record(ptr, 64)
+      Slice.new(space.block_address((space.granule(ptr) >> 11).to_u32), GC::Immix::BLOCK_SIZE).fill(42_u8)
+      ptr
+    end
+    allocator.reset
+    space.prepare_collection
+    space.mark(space.granule(sparse))
+    (1_u32...space.high_water).each { |block| space.sweep_block(block) }
+    space.rebuild_lists(aging: false, release: true)
+
+    space.info((space.granule(dead) >> 11).to_u32).value.dirty?.should be_false
+    dead.value.should eq(0)
+    Slice.new(sparse, 64).all?(42_u8).should be_true
+    (sparse + 16384).value.should eq(0)
+    # its holes don't read as zero all over
+    space.info((space.granule(sparse) >> 11).to_u32).value.dirty?.should be_true
+  end
+
   it "keeps the kernel from filling up huge pages that are partly discarded" do
     size = 64_u64 << 20
     region = GC::Immix::Region.new

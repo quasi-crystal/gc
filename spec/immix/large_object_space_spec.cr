@@ -1,11 +1,11 @@
 require "../spec_helper"
 require "../support/filled_spaces"
 
-private def new_los(size = 64_u64 << 20)
+private def new_los(size = 64_u64 << 20, huge_pages = false)
   region = GC::Immix::Region.new
   region.reserve(size, GC::Immix::HUGE_PAGE_SIZE.to_u64).should be_true
   los = GC::Immix::LargeObjectSpace.new
-  los.setup(region.base, size).should be_true
+  los.setup(region.base, size, huge_pages).should be_true
   los
 end
 
@@ -122,6 +122,42 @@ describe GC::Immix::LargeObjectSpace do
     los.alloc(37, true, 0).should eq(tight)
     los.alloc(37, true, 0).should eq(long)
     los.verify
+  end
+
+  it "returns free runs at once if asked to" do
+    los = new_los
+    a = los.alloc(16, false, 0)
+    los.alloc(1, false, 0)
+    los.page_address(a).value = 42_u8
+    los.free(a)
+    los.age_free_runs
+    los.page_address(a).value.should_not eq(0)
+    los.age_free_runs(release: true)
+    los.page_address(a).value.should eq(0)
+    los.verify
+  end
+
+  it "requests huge pages only around big objects" do
+    los = new_los(huge_pages: true)
+    per_page = GC::Immix::LargeObjectSpace::PAGES_PER_HUGE_PAGE
+    big = GC::Immix::LargeObjectSpace::HUGE_PAGE_OBJECT_PAGES
+    first = (GC::Immix::HUGE_PAGE_START >> GC::Immix::PAGE_SHIFT).to_u32
+    los.alloc(big, false, 0) # before the first huge page
+    while los.top < first + 2 * per_page - 1
+      los.alloc(1, false, 0)
+    end
+    (0...4).map { |i| los.entry(first + i * per_page).value.huge? }.should eq([false] * 4)
+    page = los.alloc(big, false, 0) # in the second and the third
+    page.should eq(first + 2 * per_page - 1)
+    (0...4).map { |i| los.entry(first + i * per_page).value.huge? }.should eq([false, true, true, false])
+    los.alloc(big - 1, false, 0)
+    small = los.top - big + 1
+    until los.top > first + 3 * per_page
+      small = los.alloc(1, false, 0)
+    end
+    los.entry(first + 3 * per_page).value.huge?.should be_false
+    los.grow(small, big, 0).should be_true
+    los.entry(first + 3 * per_page).value.huge?.should be_true
   end
 
   it "respects the committed memory limit" do

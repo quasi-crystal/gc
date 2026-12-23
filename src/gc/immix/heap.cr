@@ -72,6 +72,10 @@ module GC::Immix
     @@huge_offset = uninitialized UInt64
     @@trigger = uninitialized UInt64
     @@last_aging = uninitialized UInt64
+    # Whether the next collection was asked for explicitly, and when one of those
+    # last returned all free memory.
+    @@release = uninitialized Bool
+    @@last_release = uninitialized UInt64
     # Finalizers registered since the last look at the process' size (see
     # `native_growth?`), and that size after the last collection.
     @@new_finalizers = uninitialized UInt64
@@ -105,7 +109,6 @@ module GC::Immix
       reservation_failed(layout, limit) unless reservation.reserve(layout.heap_size, HugeSpace::MIN_CAPACITY)
       if @@options.huge_pages?
         OS.use_huge_pages(reservation.base + HUGE_PAGE_START, space_size &- HUGE_PAGE_START)
-        OS.use_huge_pages(reservation.base + space_size + HUGE_PAGE_START, space_size &- HUGE_PAGE_START)
       end
       @@heap_start = reservation.base.address
       @@heap_size = layout.heap_size
@@ -113,7 +116,7 @@ module GC::Immix
       @@huge_offset = space_size &* 2
 
       unless @@space.setup(reservation.base, space_size, @@options.huge_pages?) &&
-             @@los.setup(reservation.base + space_size, space_size) &&
+             @@los.setup(reservation.base + space_size, space_size, @@options.huge_pages?) &&
              (huge_size == 0 || @@huge.setup(reservation.base + space_size &* 2, huge_size, @@options.huge_pages?)) &&
              Markers.setup(layout.markers, layout.stack_size) &&
              Roots.setup &&
@@ -1138,11 +1141,17 @@ module GC::Immix
     #
     # With *finalize*, also runs the finalizers that are queued then, outside of
     # the critical section.
+    #
+    # Returns free memory to the OS at once instead of when it has aged, unless
+    # that happened less than `DISCARD_INTERVAL` ago: a program that collects in
+    # a loop would fault the same memory in again every time.
     def self.collect_explicitly(finalize : Bool = false) : Nil
       Threads.lock
       init unless @@initialized
       Threads.register_current
+      @@release = true
       collect_now
+      @@release = false
       claimed = finalize && Finalization.claim
       Threads.unlock
       Finalization.run_pending(UInt64::MAX, claimed) if finalize
@@ -1196,6 +1205,8 @@ module GC::Immix
       # free memory ages at most once per DISCARD_INTERVAL
       aging = t_marked &- @@last_aging >= DISCARD_INTERVAL
       @@last_aging = t_marked if aging
+      release = @@release && t_marked &- @@last_release >= DISCARD_INTERVAL
+      @@last_release = t_marked if release
       live = Markers.sweep(pointerof(@@space)) { los_live = @@los.sweep &+ @@huge.sweep }
       live &+= los_live
       rebuild_free_filter
@@ -1212,8 +1223,8 @@ module GC::Immix
 
       # The rest only needs the lock, which every thread needs to get its next
       # block. It may return a lot of memory to the OS.
-      @@space.rebuild_lists(aging)
-      @@los.age_free_runs if aging
+      @@space.rebuild_lists(aging, release)
+      @@los.age_free_runs(release) if aging || release
 
       # The budget follows the cost of marking. Atomic objects aren't scanned, and
       # large ones are so few that their number costs nothing either; the stacks
@@ -1232,7 +1243,7 @@ module GC::Immix
       extra = Math.min((threads &- 1) &* THREAD_HEAP_SIZE, blocks << BLOCK_SHIFT)
       @@trigger = Math.max(@@options.initial_heap_size &+ extra, Heap.allocation_budget(scanned, @@options.heap_growth))
       # huge memory kept for reuse beyond the next cycle's needs is given back
-      @@huge.trim(@@trigger, aging)
+      @@huge.trim(@@trigger, aging, release)
       t_finished = Heap.monotonic_ns
       @@new_finalizers = 0_u64
       @@resident_after = OS.resident_bytes

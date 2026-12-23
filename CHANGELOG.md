@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `GC.collect` returns free memory to the system at once (at most every 500 ms). Before, this took four calls.
+- Servers with many connections need much less memory: I/O buffers no longer get huge pages, which made memory resident that was never used.
+
 ## 0.1.0 (2026-12-23)
 
 First public release.

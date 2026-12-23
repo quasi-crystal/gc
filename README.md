@@ -65,7 +65,7 @@ The environment variables are read once, when the program starts. Sizes are in b
 | `GC_MAXIMUM_HEAP_SIZE` | none | Limit of the heap. A program that needs more exits with status 1 and `Out of memory`. The collector's own tables are not included. |
 | `GC_MARKERS` | number of CPUs, at most 8 | Threads that mark and sweep, including the one that started the collection. 1 disables the helper threads. At most 32. The default respects the CPU affinity and the CPU quota of the cgroup (v2), and uses only 4 threads for less than 40 MiB of live memory, up to 8 for 64 MiB. If you set a number, every parallel collection uses that many. |
 | `GC_PARALLEL_MARK_MIN` | `1m` | Use the helper threads only if at least this much memory survived the last collection. |
-| `GC_HUGE_PAGES` | `1` | 1 asks the kernel for transparent huge pages, except for the start of the heap. 0 does not. Has no effect with 16 KiB and 64 KiB pages. |
+| `GC_HUGE_PAGES` | `1` | 1 asks the kernel for transparent huge pages, except for the start of the heap and around objects from 8 to 128 KiB (often I/O buffers that are hardly used). 0 does not: try it if a program spends much time in the kernel while memory is fragmented. Has no effect with 16 KiB and 64 KiB pages. |
 | `GC_SPACE_SIZE` | physical memory, at least `32g` | Address space for objects up to 8 KiB, and the same again for larger ones. It limits how much of each kind can exist. |
 | `GC_HUGE_SPACE_SIZE` | `4096g` | Address space for objects of 2 MiB and more. |
 
@@ -103,18 +103,11 @@ Objects with finalizers may own memory that the collector doesn't manage, like t
 
 ### Memory returned to the system
 
-Free memory goes back to the system during collections only. It must have stayed unused for two more collections, at least 500 ms apart. An idle program does not collect, so it keeps its memory.
+Free memory goes back to the system during collections only. In automatic collections, it must have stayed unused for two more collections, at least 500 ms apart. `GC.collect` returns it at once, but at most every 500 ms: a program that calls it in a loop would otherwise need the same memory again and again. An idle program does not collect, so it keeps its memory.
 
-This covers areas of at least 32 KiB (64 KiB for objects above 8 KiB) without any live object. Among objects up to 8 KiB, whole pages between live objects are returned too, one collection later, where at least half of a 32 KiB area is free. Smaller gaps are reused, but not returned.
+This covers areas of at least 32 KiB (64 KiB for objects above 8 KiB) without any live object. Among objects up to 8 KiB, whole pages between live objects are returned too (one automatic collection later), where at least half of a 32 KiB area is free. Smaller gaps are reused, but not returned.
 
-To return memory after a peak, collect four times:
-
-```crystal
-4.times do
-  GC.collect
-  sleep 0.6.seconds
-end
-```
+To return memory after a peak, call `GC.collect` once. What finalizers release, and objects that only become garbage when these have run, need another call at least 500 ms later.
 
 `GC.stats.heap_size` still includes most of the returned memory, and `unmapped_bytes` is always 0. Look at the resident size of the process instead.
 
@@ -159,33 +152,51 @@ The child of a `fork` can go on using the collector, also if the parent had seve
 
 ## Performance
 
-`bench/run.sh` builds every `bench/*.cr` against both GCs (`--release`, checksums compared) and reports median wall time, peak RSS and collection counts. Example results of one session with `BENCH_RUNS=5`, on x86_64 Linux (Ryzen 9 5900X) with Crystal 1.22.3 and some other load. `parallel` and `phases` are not in the table, because they measure other things:
+`bench/run.sh` builds every `bench/*.cr` against both GCs (`--release`, checksums compared) and reports median wall time, peak RSS and collection counts. Example results of one session with `BENCH_RUNS=5`, on x86_64 Linux (Ryzen 9 5900X) with Crystal 1.22.3. The machine was otherwise idle. `parallel` and `phases` are not in the table, because they measure other things:
 
 | benchmark | boehm time (s) | immix time (s) | boehm RSS (MB) | immix RSS (MB) | boehm GCs | immix GCs |
 |---|---:|---:|---:|---:|---:|---:|
-| array_growth | 0.21 | 0.11 | 70.9 | 48.9 | 28 | 41 |
-| binary_trees | 0.26 | 0.14 | 16.3 | 25.4 | 91 | 54 |
-| containers | 0.80 | 0.68 | 57.1 | 59.3 | 79 | 72 |
-| fibers | 0.43 | 0.16 | 62.8 | 21.5 | 103 | 45 |
-| hash_churn | 0.27 | 0.15 | 5.6 | 6.8 | 275 | 95 |
-| huge_growth | 1.72 | 0.67 | 1376.8 | 762.9 | 28 | 36 |
-| interleaved_growth | 0.78 | 0.48 | 100.9 | 65.1 | 35 | 167 |
-| json | 0.35 | 0.22 | 4.3 | 5.2 | 419 | 90 |
-| large_churn | 1.84 | 0.82 | 1640.7 | 1725.7 | 132 | 67 |
-| live_heap | 1.08 | 0.96 | 62.3 | 67.6 | 52 | 34 |
-| mixed_cache | 0.88 | 0.57 | 55.2 | 57.1 | 48 | 24 |
-| strings | 0.19 | 0.08 | 3.8 | 5.0 | 828 | 102 |
+| array_growth | 0.22 | 0.11 | 86.4 | 48.9 | 23 | 43 |
+| binary_trees | 0.25 | 0.14 | 16.3 | 25.3 | 91 | 54 |
+| containers | 0.72 | 0.67 | 56.8 | 61.0 | 81 | 71 |
+| fibers | 0.41 | 0.17 | 63.2 | 21.5 | 103 | 45 |
+| hash_churn | 0.28 | 0.15 | 5.3 | 6.7 | 274 | 95 |
+| http_server | 1.73 | 1.59 | 53.9 | 56.6 | 42 | 12 |
+| huge_growth | 1.73 | 0.67 | 1361.6 | 763.1 | 29 | 34 |
+| interleaved_growth | 0.77 | 0.48 | 100.3 | 65.0 | 35 | 163 |
+| json | 0.30 | 0.21 | 4.4 | 5.1 | 416 | 90 |
+| json_generate | 0.87 | 0.70 | 249.4 | 252.4 | 9 | 7 |
+| large_churn | 1.78 | 0.98 | 1638.5 | 1727.5 | 133 | 67 |
+| live_heap | 0.96 | 0.64 | 62.3 | 67.5 | 52 | 34 |
+| mixed_cache | 0.86 | 0.58 | 55.4 | 56.7 | 48 | 24 |
+| reverse_complement | 0.47 | 0.37 | 184.9 | 164.7 | 14 | 13 |
+| strings | 0.20 | 0.08 | 3.7 | 4.9 | 828 | 102 |
+
+`large_churn` replaces large objects of random sizes all the time. It depends most on the state of the machine: when memory is fragmented, the kernel stalls the program while it looks for free huge pages, and we have seen it take several times as long. With `GC_HUGE_PAGES=0` this doesn't happen, but it took 1.58 s here.
+
+`http_server` has 500 keep-alive connections. After one `GC.collect`, 21 MB of its memory are left with this GC, and 52 MB with Boehm.
+
+### Real-world: a Kemal server
+
+A [Kemal](https://kemalcr.com) application that answers with small JSON documents, under load from `wrk`. All clients disconnected and came back once. The table shows the resident memory of the server, as medians of 5 runs:
+
+| connections | | Boehm (MB) | this GC (MB) |
+|---:|---|---:|---:|
+| 100 | under load | 24 | 26 |
+| | after one `GC.collect` | 24 | 14 |
+| 1000 | under load | 133 | 104 |
+| | after one `GC.collect` | 133 | 37 |
 
 ### Real-world: the Crystal compiler
 
-The official Crystal compiler (1.22.3) builds and runs on this GC. We built it from source twice with `--release`: once with the stdlib's Boehm GC, once with this shard first in `CRYSTAL_PATH`. Both compilers then did the same work, in 5 alternating runs each, on the machine above with some other load. Every run started with an empty compiler cache. The table shows medians.
+The official Crystal compiler (1.22.3) builds and runs on this GC. We built it from source twice with `--release`: once with the stdlib's Boehm GC, once with this shard first in `CRYSTAL_PATH`. Both compilers then did the same work, in 5 alternating runs each, on the machine above. Every run started with an empty compiler cache. The table shows medians.
 
 | task | compiler with | time (s) | peak RSS (MB) |
 |---|---|---:|---:|
-| type-check the standard library's specs (`--no-codegen`) | Boehm (stdlib) | 18.79 | 2724 |
-| | this GC | 12.83 | 2454 |
-| build the compiler (without `--release`) | Boehm (stdlib) | 31.01 | 4695 |
-| | this GC | 21.85 | 4127 |
+| type-check the standard library's specs (`--no-codegen`) | Boehm (stdlib) | 18.20 | 2723 |
+| | this GC | 10.80 | 2460 |
+| build the compiler (without `--release`) | Boehm (stdlib) | 30.29 | 4690 |
+| | this GC | 20.29 | 4094 |
 
 While it generates code, much of the compiler's memory belongs to LLVM, outside the heap. Both compilers produced byte-identical binaries for the same source, also with `--release`.
 
