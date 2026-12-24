@@ -5,9 +5,9 @@
 # Run from any directory:
 #   test/fault_injection/run.sh
 #
-# To check another source tree (for example, a pre-fix git archive), without
-# overwriting this tree's binaries:
-#   GC_ROOT=/tmp/prefix BUILD_DIR=/tmp/prefix-fi test/fault_injection/run.sh
+# To check another source tree (for example, a pre-fix git archive):
+#   GC_ROOT=/tmp/prefix test/fault_injection/run.sh
+# Binaries go to a directory per source tree in ${TMPDIR:-/tmp}, or to BUILD_DIR.
 #
 # The runner builds the shims with cc -shared -fPIC and the drivers with
 # $CRYSTAL (default: crystal) and GC_ROOT/src first in CRYSTAL_PATH, using a
@@ -18,7 +18,7 @@ set -u
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=${GC_ROOT:-$(CDPATH= cd -- "$script_dir/../.." && pwd)}
 root=$(CDPATH= cd -- "$root" && pwd) || exit 1
-build=${BUILD_DIR:-$script_dir/build}
+build=${BUILD_DIR:-${TMPDIR:-/tmp}/gangue$(printf %s "$root" | tr / -)/fault_injection}
 mkdir -p "$build" || exit 1
 build=$(CDPATH= cd -- "$build" && pwd) || exit 1
 CRYSTAL=${CRYSTAL:-crystal}

@@ -28,7 +28,7 @@ module GC::Immix
     property list_reused : UInt64
     # Small objects that `realloc` moved (it frees the old copy).
     property realloc_moves : UInt64
-    # Stacks and TLS of fibers and stopped threads and other ranges that are
+    # Stacks of fibers and stopped threads and other ranges that are
     # pushed as roots (or scanned at once, if only one marker takes part):
     # bytes in the last collection and in total.
     property pushed_bytes : UInt64
@@ -106,7 +106,7 @@ module GC::Immix
       space_size = layout.space_size
       huge_size = layout.huge_size
       reservation = Region.new
-      reservation_failed(layout, limit) unless reservation.reserve(layout.heap_size, HugeSpace::MIN_CAPACITY)
+      reservation_failed(layout, limit) unless reservation.reserve(layout.heap_size, HugeSpace::MIN_CAPACITY, heap: true)
       if @@options.huge_pages?
         OS.use_huge_pages(reservation.base + HUGE_PAGE_START, space_size &- HUGE_PAGE_START)
       end
@@ -120,17 +120,17 @@ module GC::Immix
              (huge_size == 0 || @@huge.setup(reservation.base + space_size &* 2, huge_size, @@options.huge_pages?)) &&
              Markers.setup(layout.markers, layout.stack_size) &&
              Roots.setup &&
+             Threads.setup_suspension &&
              Finalization.setup
         reservation_failed(layout, limit)
       end
       if @@options.print_stats
-        LibC.dprintf(2, "GC layout: Immix and LOS %llu MiB each, huge %llu MiB, %llu markers, mark stacks %llu KiB\n",
+        Debug.print("GC layout: Immix and LOS %llu MiB each, huge %llu MiB, %llu markers, mark stacks %llu KiB\n",
           space_size >> 20, huge_size >> 20, layout.markers, layout.stack_size >> 10)
       end
 
       @@trigger = @@options.initial_heap_size
-      Threads.install_signal_handlers
-      Threads.install_fork_handlers
+      Threads.setup
       @@initialized = true
     end
 
@@ -219,8 +219,7 @@ module GC::Immix
       # (0 wraps around)
       return allocate_large_or_empty(size, atomic, clear) if size &- 1 >= MAX_SMALL_OBJECT_SIZE
       size = Immix.align_up(size, GRANULE_SIZE.to_u64)
-      return allocate_with_accessor(size, atomic, clear) unless Threads.offset_known?
-      state = Threads.current
+      state = Threads.current_or { return allocate_with_accessor(size, atomic, clear) }
       state.value.in_alloc = 1_u8
       Atomics.signal_fence
       allocator = state.value.allocator(atomic)
@@ -343,7 +342,7 @@ module GC::Immix
     private def self.keep_rest(state : ThreadState*, atomic : Bool) : Nil
       ptr, size = state.value.allocator(atomic).value.take_rest
       granules = size >> GRANULE_SHIFT
-      return if granules < MIN_HOLE_GRANULES || granules > FREE_LIST_CLASSES || @@options.free_mode < 2
+      return if granules < MIN_HOLE_GRANULES || granules > FREE_LIST_CLASSES
       @@space.record(ptr, size)
       push_free(state, atomic, ptr, granules)
     end
@@ -629,13 +628,13 @@ module GC::Immix
     # for reducing browser memory use", 2022).
     def self.allocation_budget(scanned : UInt64, growth : UInt64) : UInt64
       extra = Math.sqrt(scanned.to_f64 * SMALL_HEAP_BUDGET).to_u64!
-      (scanned &+ extra) &* growth // 100
+      ((scanned &+ extra) &* growth).unsafe_div(100)
     end
 
     private def self.maybe_collect : Bool
       if (stress = @@options.stress) != 0
         @@slow_paths &+= 1
-        if @@slow_paths % stress == 0
+        if @@slow_paths.unsafe_mod(stress) == 0
           return collect_now
         end
       end
@@ -651,7 +650,7 @@ module GC::Immix
       @@new_finalizers = 0_u64
       expected = @@resident_after &+ @@stats.allocated_since_gc
       growth = Layout.saturating_sub(OS.resident_bytes, expected)
-      growth > Math.max(@@trigger // 100 &* NATIVE_GROWTH, MIN_NATIVE_GROWTH)
+      growth > Math.max(@@trigger.unsafe_div(100) &* NATIVE_GROWTH, MIN_NATIVE_GROWTH)
     end
 
     private def self.collect_now : Bool
@@ -663,8 +662,8 @@ module GC::Immix
     end
 
     private def self.out_of_memory(size : UInt64) : NoReturn
-      LibC.dprintf(2, "Out of memory: failed to allocate %llu bytes\n", size)
-      LibC._exit(1)
+      Debug.print("Out of memory: failed to allocate %llu bytes\n", size)
+      OS.exit(1)
     end
 
     # Completes first-touch registration and lazy initialization; the lock must
@@ -946,7 +945,7 @@ module GC::Immix
       address = pointer.address
       return false unless address &- @@heap_start < @@los_offset
       return false unless address & (GRANULE_SIZE.to_u64 &- 1) == 0
-      return false if @@options.no_free? || @@options.free_mode == 0
+      return false if @@options.no_free?
       ptr = pointer.as(UInt8*)
       state.value.in_alloc = 1_u8
       Atomics.signal_fence
@@ -986,7 +985,6 @@ module GC::Immix
         state.value.lifo_freed = state.value.lifo_freed &+ size
         return size
       end
-      return 0_u64 if @@options.free_mode < 2
       if granules > FREE_LIST_CLASSES
         # In an `Active` block, `free_locked` would leave the object to the next
         # collection too: don't take the lock for that in `realloc`. (If the
@@ -1168,7 +1166,7 @@ module GC::Immix
     def self.collect(& : ->) : Nil
       return if @@collecting || !@@initialized
       @@collecting = true
-      start_time = Heap.monotonic_ns
+      start_time = OS.monotonic_ns
 
       Threads.block_switches(wait: false)
       Roots.collect_static
@@ -1188,14 +1186,14 @@ module GC::Immix
       @@space.prepare_collection
       @@stats.pushed_bytes = 0_u64
 
-      t_stopped = Heap.monotonic_ns
+      t_stopped = OS.monotonic_ns
       Roots.scan_static
       Finalization.scan_pending
       Threads.each_pending_root { |address| mark_word(address) }
       yield
       scan_other_threads
       drain
-      t_marked = Heap.monotonic_ns
+      t_marked = OS.monotonic_ns
       {% if flag?(:gc_debug) %}
         verify_marking if @@options.verify_marking?
       {% end %}
@@ -1210,7 +1208,7 @@ module GC::Immix
       live = Markers.sweep(pointerof(@@space)) { los_live = @@los.sweep &+ @@huge.sweep }
       live &+= los_live
       rebuild_free_filter
-      t_swept = Heap.monotonic_ns
+      t_swept = OS.monotonic_ns
       {% if flag?(:gc_debug) %}
         @@space.verify
         @@los.verify
@@ -1219,7 +1217,7 @@ module GC::Immix
 
       Threads.start_world
       Threads.allow_switches
-      pause = Heap.monotonic_ns &- start_time
+      pause = OS.monotonic_ns &- start_time
 
       # The rest only needs the lock, which every thread needs to get its next
       # block. It may return a lot of memory to the OS.
@@ -1233,18 +1231,18 @@ module GC::Immix
       large = @@los.atomic_live_bytes &+ @@huge.atomic_live_bytes
       pointerful = live &- Math.min(live, small &+ large)
       weight = @@options.atomic_weight
-      scanned = pointerful &+ small &* weight // 100 &+ large &* weight // (100 * LARGE_ATOMIC_DIVISOR)
+      scanned = pointerful &+ (small &* weight).unsafe_div(100) &+ (large &* weight).unsafe_div(100 * LARGE_ATOMIC_DIVISOR)
       scanned &+= @@stats.pushed_bytes
       # A small heap is filled faster by more threads, and each has to be stopped
       # and scanned, so every collection would leave them little time to run. How
       # many threads allocate a lot: 1 if one does and the others hardly. The
       # blocks taken limit it too, as a few of them don't tell.
-      threads = most_blocks == 0 ? 1_u64 : blocks // most_blocks
+      threads = most_blocks == 0 ? 1_u64 : blocks.unsafe_div(most_blocks)
       extra = Math.min((threads &- 1) &* THREAD_HEAP_SIZE, blocks << BLOCK_SHIFT)
       @@trigger = Math.max(@@options.initial_heap_size &+ extra, Heap.allocation_budget(scanned, @@options.heap_growth))
       # huge memory kept for reuse beyond the next cycle's needs is given back
       @@huge.trim(@@trigger, aging, release)
-      t_finished = Heap.monotonic_ns
+      t_finished = OS.monotonic_ns
       @@new_finalizers = 0_u64
       @@resident_after = OS.resident_bytes
       @@stats.collections &+= 1
@@ -1260,32 +1258,17 @@ module GC::Immix
       @@collecting = false
 
       if @@options.print_stats
-        LibC.dprintf(2, "GC #%llu: live %llu KiB, heap %llu KiB (los %llu KiB, huge %llu KiB), blocks taken %llu recycled %llu fresh, %d threads, %d markers, pause %llu us (stop %llu, mark %llu, sweep %llu), then %llu us\n",
+        Debug.print("GC #%llu: live %llu KiB, heap %llu KiB (los %llu KiB, huge %llu KiB), blocks taken %llu recycled %llu fresh, %d threads, %d markers, pause %llu us (stop %llu, mark %llu, sweep %llu), then %llu us\n",
           @@stats.collections, live >> 10, committed_bytes >> 10, @@los.committed_bytes >> 10, @@huge.dirty_bytes >> 10,
-          @@stats.recycled_blocks, @@stats.fresh_blocks, Threads.count, Markers.phase_markers, pause // 1000,
-          (t_stopped &- start_time) // 1000, (t_marked &- t_stopped) // 1000, (t_swept &- t_marked) // 1000,
-          (t_finished &- start_time &- pause) // 1000)
+          @@stats.recycled_blocks, @@stats.fresh_blocks, Threads.count, Markers.phase_markers, pause.unsafe_div(1000),
+          (t_stopped &- start_time).unsafe_div(1000), (t_marked &- t_stopped).unsafe_div(1000), (t_swept &- t_marked).unsafe_div(1000),
+          (t_finished &- start_time &- pause).unsafe_div(1000))
         if @@stats.pushed_bytes != 0
-          LibC.dprintf(2, "GC #%llu: pushed roots %llu KiB\n", @@stats.collections, @@stats.pushed_bytes >> 10)
+          Debug.print("GC #%llu: pushed roots %llu KiB\n", @@stats.collections, @@stats.pushed_bytes >> 10)
         end
-        {% if flag?(:gc_mark_stats) %}
-          words, found, root_words, root_found = take_mark_counts
-          @@total_mark_counts[0] &+= words
-          @@total_mark_counts[1] &+= found
-          @@total_mark_counts[2] &+= root_words
-          @@total_mark_counts[3] &+= root_found
-          scan_ns, _ = take_pushed_scan
-          @@total_mark_counts[4] &+= scan_ns
-          LibC.dprintf(2, "GC #%llu: scanned %llu words, %llu heap pointers; pushed roots %llu words (%llu%%), %llu pointers (%llu%%), dry scan %llu us (%llu%% of mark)\n",
-            @@stats.collections, words, found, root_words, percent(root_words, words), root_found, percent(root_found, found),
-            scan_ns // 1000, percent(scan_ns, t_marked &- t_stopped))
-        {% end %}
       end
       @@stats.recycled_blocks = @@stats.fresh_blocks = 0_u64
     end
-
-    # Totals of `take_mark_counts` (`-Dgc_mark_stats`).
-    @@total_mark_counts = uninitialized StaticArray(UInt64, 5)
 
     # The number of markers for the next collection, going by what the last one
     # found.
@@ -1293,11 +1276,7 @@ module GC::Immix
       live = @@stats.live_bytes
       return 1 if live < @@options.parallel_mark_min
       return Markers.count if @@options.markers != 0
-      Math.min(Markers.count, Math.max(live // LIVE_PER_MARKER, MIN_PARALLEL_MARKERS).to_i32!)
-    end
-
-    private def self.percent(part : UInt64, whole : UInt64) : UInt64
-      whole == 0 ? 0_u64 : part &* 100 // whole
+      Math.min(Markers.count, Math.max(live.unsafe_div(LIVE_PER_MARKER), MIN_PARALLEL_MARKERS).to_i32!)
     end
 
     def self.print_summary : Nil
@@ -1305,22 +1284,17 @@ module GC::Immix
       Threads.lock
       Threads.each { |t| take_free_counts(t) }
       s = @@stats
-      LibC.dprintf(2, "GC summary: %llu collections, pauses %llu ms (mark %llu ms), allocated %llu KiB, pushed roots %llu KiB\n",
-        s.collections, s.total_pause_ns // 1_000_000, s.total_mark_ns // 1_000_000, s.total_allocated >> 10, s.total_pushed_bytes >> 10)
-      LibC.dprintf(2, "GC summary: frees lifo %llu (%llu KiB), list %llu (%llu KiB), locked %llu (%llu KiB); list reuses %llu (%llu KiB); realloc moves %llu\n",
+      Debug.print("GC summary: %llu collections, pauses %llu ms (mark %llu ms), allocated %llu KiB, pushed roots %llu KiB\n",
+        s.collections, s.total_pause_ns.unsafe_div(1_000_000), s.total_mark_ns.unsafe_div(1_000_000), s.total_allocated >> 10, s.total_pushed_bytes >> 10)
+      Debug.print("GC summary: frees lifo %llu (%llu KiB), list %llu (%llu KiB), locked %llu (%llu KiB); list reuses %llu (%llu KiB); realloc moves %llu\n",
         s.lifo_frees, s.lifo_freed >> 10, s.list_frees, s.list_freed >> 10, s.locked_frees, s.locked_freed >> 10,
         s.list_reuses, s.list_reused >> 10, s.realloc_moves)
       if s.mark_overflows != 0
-        LibC.dprintf(2, "GC summary: recovered from %llu mark stack overflows\n", s.mark_overflows)
+        Debug.print("GC summary: recovered from %llu mark stack overflows\n", s.mark_overflows)
       end
       if s.cycle_visits != 0
-        LibC.dprintf(2, "GC summary: visited %llu objects to order the finalizers of cycles\n", s.cycle_visits)
+        Debug.print("GC summary: visited %llu objects to order the finalizers of cycles\n", s.cycle_visits)
       end
-      {% if flag?(:gc_mark_stats) %}
-        c = @@total_mark_counts
-        LibC.dprintf(2, "GC summary: scanned %llu words, %llu heap pointers; pushed roots %llu words (%llu%%), %llu pointers (%llu%%), dry scan %llu ms (%llu%% of mark)\n",
-          c[0], c[1], c[2], percent(c[2], c[0]), c[3], percent(c[3], c[1]), c[4] // 1_000_000, percent(c[4], s.total_mark_ns))
-      {% end %}
       Threads.unlock
     end
 
@@ -1331,6 +1305,7 @@ module GC::Immix
     end
 
     private def self.scan_other_threads : Nil
+      Threads.each_captured { |start, stop| scan_running_stack(start, stop) }
       me = Threads.current
       Threads.each do |t|
         next if t == me
@@ -1344,7 +1319,6 @@ module GC::Immix
           Debug.fatal("thread stack pointer %p outside of its stack", top) if top >= bottom.as(UInt8*)
         end
         scan_thread_stack(top, bottom.as(UInt8*))
-        scan_root_range(t.value.tls_start, t.value.tls_end, LAZY_ROOT_OTHER_THREAD) unless t.value.tls_start.null?
       end
     end
 
@@ -1354,7 +1328,7 @@ module GC::Immix
     def self.verify_marking : Nil
       @@verify_reports = 0
       each_marked_pointerful { |start, stop| verify_object(start, stop) }
-      LibC.dprintf(2, "GC verify: %d problems\n", @@verify_reports) if @@verify_reports > 0
+      Debug.print("GC verify: %d problems\n", @@verify_reports) if @@verify_reports > 0
     end
 
     # Yields the extent of every marked object that is scanned.
@@ -1438,7 +1412,7 @@ module GC::Immix
                       "unmarked"
                     end
           if problem && @@verify_reports < 20
-            LibC.dprintf(2, "GC verify: %s pointer 0x%llx at %p (offset %lld in object %p..%p)\n",
+            Debug.print("GC verify: %s pointer 0x%llx at %p (offset %lld in object %p..%p)\n",
               problem, value, p, p.as(UInt8*) - start, start, stop)
             describe(p.address)
             describe(value)
@@ -1451,39 +1425,34 @@ module GC::Immix
 
     def self.describe(address : UInt64) : Nil
       unless in_heap?(address)
-        LibC.dprintf(2, "%p: not in heap\n", address)
+        Debug.print("%p: not in heap\n", address)
         return
       end
       if address &- @@heap_start < @@los_offset
         g = @@space.granule(Pointer(UInt8).new(address))
         block = (g >> BLOCK_GRANULE_SHIFT).to_u32!
         if block >= @@space.high_water
-          LibC.dprintf(2, "%p: block %u beyond the high water mark %u\n", address, block, @@space.high_water)
+          Debug.print("%p: block %u beyond the high water mark %u\n", address, block, @@space.high_water)
           return
         end
         inf = @@space.info(block)
         start, stop = @@space.find_object(address)
-        LibC.dprintf(2, "%p: block %u state %d atomic %d dirty %d live %u holes %u, granule %llu (start %d end %d mark %d), object %lld..%lld\n",
+        Debug.print("%p: block %u state %d atomic %d dirty %d live %u holes %u, granule %llu (start %d end %d mark %d), object %lld..%lld\n",
           address, block, inf.value.state.value.to_i32, inf.value.atomic? ? 1 : 0, inf.value.dirty? ? 1 : 0, inf.value.live_granules.to_u32, inf.value.hole_granules.to_u32,
           g & BLOCK_GRANULE_MASK, @@space.starts.set?(g) ? 1 : 0, @@space.ends.set?(g) ? 1 : 0, @@space.marks.set?(g) ? 1 : 0,
           start < 0 ? -1_i64 : start & BLOCK_GRANULE_MASK, stop < 0 ? -1_i64 : stop & BLOCK_GRANULE_MASK)
       elsif address &- @@heap_start < @@huge_offset
         page = @@los.find_object(address)
-        LibC.dprintf(2, "%p: los page %u\n", address, page)
+        Debug.print("%p: los page %u\n", address, page)
       else
         s = @@huge.find(address)
         if s.null?
-          LibC.dprintf(2, "%p: huge space, no object\n", address)
+          Debug.print("%p: huge space, no object\n", address)
         else
-          LibC.dprintf(2, "%p: huge object %p size %llu capacity %llu committed %llu dirty %llu flags %d\n", address,
+          Debug.print("%p: huge object %p size %llu capacity %llu committed %llu dirty %llu flags %d\n", address,
             s.value.start, s.value.size, s.value.capacity, s.value.committed, s.value.dirty, s.value.flags.to_i32)
         end
       end
-    end
-
-    def self.monotonic_ns : UInt64
-      LibC.clock_gettime(LibC::CLOCK_MONOTONIC, out ts)
-      ts.tv_sec.to_u64! &* 1_000_000_000 &+ ts.tv_nsec.to_u64!
     end
   end
 end

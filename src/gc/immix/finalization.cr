@@ -108,7 +108,7 @@ module GC::Immix
     @[NoInline]
     private def grow : Bool
       return reserve(64_u64) if @capacity == 0
-      return true if bytes >= HUGE_PAGE_SIZE // 2 && reserve(@capacity &* 4)
+      return true if bytes >= HUGE_PAGE_SIZE.unsafe_div(2) && reserve(@capacity &* 4)
       reserve(@capacity &* 2)
     end
   end
@@ -127,7 +127,7 @@ module GC::Immix
     end
 
     def push(value : PendingFinalizer) : Nil
-      if @entries.full? && @first > @entries.size // 2
+      if @entries.full? && @first > @entries.size.unsafe_div(2)
         # reuse the space of those removed (amortized constant cost per entry)
         @entries.drop(@first)
         @first = 0_u64
@@ -283,6 +283,11 @@ module GC::Immix
     @@claim_active = uninitialized Bool
     @@running = uninitialized FinalizerStack(RunningFinalizer)
     @@fiber_hook = uninitialized Proc(Void*)
+
+    # Returned by the fiber hook for a thread of the runtime that is starting.
+    # It runs no finalizers: they could use the current fiber, and nothing would
+    # rescue their exceptions.
+    NO_FIBER_YET = 1_u64
 
     # Snapshot of finalizable objects not reached by real roots, what the fast
     # traversal marked from them, and the explicit Tarjan state used only if
@@ -632,8 +637,8 @@ module GC::Immix
       !@@pending.empty? || !@@claimed.empty?
     end
 
-    # Sets the procedure that returns the current fiber, null if there is none.
-    # It must not allocate or lock.
+    # Sets the procedure that returns the current fiber, null if there is none, or
+    # `NO_FIBER_YET`. It must not allocate or lock.
     def self.fiber_hook=(hook : Proc(Void*)) : Nil
       @@fiber_hook = hook
     end
@@ -645,7 +650,7 @@ module GC::Immix
     # the critical section of the collection.
     def self.claim : Bool
       fiber, _ = context
-      return false if @@claim_active || running?(fiber)
+      return false if @@claim_active || fiber.address == NO_FIBER_YET || running?(fiber)
       @@claimed.take(pointerof(@@pending))
       @@claim_active = true
     end
@@ -659,6 +664,7 @@ module GC::Immix
     # interrupts another one of the same fiber.
     def self.run_pending(limit : UInt64, claimed : Bool = false) : Nil
       fiber, thread = context
+      return if fiber.address == NO_FIBER_YET && !claimed
       Threads.lock
       if running?(fiber)
         Threads.unlock

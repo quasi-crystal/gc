@@ -6,24 +6,17 @@ module GC::Immix
     @region : Region
     @bottom : UInt64
     @top : UInt64
-    # Counts of `drain` (`-Dgc_mark_stats`) since `Heap.take_mark_counts`:
-    # words scanned and heap pointers found, in all ranges and in pushed
-    # root ranges.
-    property scanned_words : UInt64
-    property found_pointers : UInt64
-    property root_words : UInt64
-    property root_pointers : UInt64
     # Set when a push found the stack full (see `Heap.recover_mark_overflow`).
     @overflowed : UInt64
     # Pads markers' stacks to separate cache lines (`@top` changes with every
     # push/pop), including the adjacent prefetched line.
-    @padding : StaticArray(UInt64, 6)
+    @padding : StaticArray(UInt64, 10)
 
     def initialize
       @region = Region.new
       @bottom = @top = 0_u64
-      @scanned_words = @found_pointers = @root_words = @root_pointers = @overflowed = 0_u64
-      @padding = StaticArray(UInt64, 6).new(0_u64)
+      @overflowed = 0_u64
+      @padding = StaticArray(UInt64, 10).new(0_u64)
     end
 
     def setup(max_bytes : UInt64) : Bool
@@ -159,32 +152,14 @@ module GC::Immix
         running ? scan_running_stack(first, last) : scan_range(first, last)
       end
       @@stats.pushed_bytes &+= (last - first).to_u64!
-      {% if flag?(:gc_mark_stats) %}
-        # time a scan of the range alone, without marking: what scanning costs
-        # on its own (it warms the cache for `drain`, lowering mark times)
-        t0 = Heap.monotonic_ns
-        p = first.as(UInt64*)
-        found = 0_u64
-        while p < last.as(UInt64*)
-          found &+= 1 if p.value &- @@heap_start < @@heap_size
-          p += 1
-        end
-        @@pushed_scan_ns &+= Heap.monotonic_ns &- t0
-        @@pushed_found &+= found
-      {% end %}
     end
 
-    LAZY_ROOT_FIBER_STACK  = 1_u64
-    LAZY_ROOT_OTHER_THREAD = 2_u64
-    LAZY_ROOT_DIRECT_SCAN  = 3_u64
-
     # Scans `[start, stop)` eagerly, or pushes it for parallel scanning when
-    # several markers take part and lazy roots are enabled for *kind*. A
-    # pushed range must stay mapped and unchanged until marking ends (the
-    # sweep runs after marking); ranges the collector may write while marking
-    # stay eager.
-    def self.scan_root_range(start : UInt8*, stop : UInt8*, kind : UInt64) : Nil
-      if @@options.lazy_roots >= kind && Markers.phase_markers > 1
+    # several markers take part. A pushed range must stay mapped and unchanged
+    # until marking ends (the sweep runs after marking), so not for ranges the
+    # collector may write while marking.
+    def self.scan_root_range(start : UInt8*, stop : UInt8*) : Nil
+      if Markers.phase_markers > 1
         push_range(start, stop)
       else
         @@stats.pushed_bytes &+= (stop - start).to_u64!
@@ -194,23 +169,12 @@ module GC::Immix
 
     # Scans or pushes the stack of a stopped thread, like `scan_root_range`.
     def self.scan_thread_stack(start : UInt8*, stop : UInt8*) : Nil
-      if @@options.lazy_roots >= LAZY_ROOT_OTHER_THREAD && Markers.phase_markers > 1
+      if Markers.phase_markers > 1
         push_range(start, stop, running: true)
       else
         @@stats.pushed_bytes &+= (stop - start).to_u64!
         scan_running_stack(start, stop)
       end
-    end
-
-    # Time spent in, and heap pointers found by, the dry scans of pushed
-    # ranges (`-Dgc_mark_stats`) since the last collection.
-    @@pushed_scan_ns = uninitialized UInt64
-    @@pushed_found = uninitialized UInt64
-
-    def self.take_pushed_scan : {UInt64, UInt64}
-      r = {@@pushed_scan_ns, @@pushed_found}
-      @@pushed_scan_ns = @@pushed_found = 0_u64
-      r
     end
 
     def self.mark_word(value : UInt64) : Nil
@@ -439,22 +403,17 @@ module GC::Immix
       Markers.drain
     end
 
-    # Scans a pushed root range directly (`GC_LAZY_ROOTS` mode 3), without the
-    # pointer FIFO and metadata prefetches root ranges barely benefit from
-    # (most words aren't heap pointers). Only for ranges outside the heap. Always
-    # used for the stacks of running code (see `mark_running_word`).
+    # Scans a pushed root range directly, without the pointer FIFO and metadata
+    # prefetches root ranges barely benefit from (most words aren't heap pointers).
+    # Only for ranges outside the heap.
     private def self.scan_root_words(stack : MarkStack*, range : ScanRange) : Nil
       running = range.start.address & RUNNING != 0
       start = Pointer(UInt64).new(range.start.address & ~RUNNING)
       stop = range.stop.as(UInt64*)
-      found = 0_u64 # (counted with -Dgc_mark_stats)
       p = start
       # a loop of its own: fibers' stacks shouldn't pay for this
       if running
         while p < stop
-          {% if flag?(:gc_mark_stats) %}
-            found &+= 1 if p.value &- @@heap_start < @@heap_size
-          {% end %}
           mark_running_word(stack, p.value)
           p += 1
         end
@@ -462,18 +421,8 @@ module GC::Immix
       while p < stop
         value = p.value
         p += 1
-        {% if flag?(:gc_mark_stats) %}
-          found &+= 1 if value &- @@heap_start < @@heap_size
-        {% end %}
         mark_word(stack, value)
       end
-      {% if flag?(:gc_mark_stats) %}
-        words = (stop.address &- start.address) >> 3
-        stack.value.scanned_words = stack.value.scanned_words &+ words
-        stack.value.found_pointers = stack.value.found_pointers &+ found
-        stack.value.root_words = stack.value.root_words &+ words
-        stack.value.root_pointers = stack.value.root_pointers &+ found
-      {% end %}
     end
 
     # Scans objects on *stack* until it is empty; with *share*, gives work to
@@ -488,7 +437,6 @@ module GC::Immix
       mask = PREFETCH_DISTANCE.to_u32 &- 1
       heap_start = @@heap_start
       heap_size = @@heap_size
-      direct_roots = @@options.lazy_roots >= LAZY_ROOT_DIRECT_SCAN
 
       loop do
         while object_count < PREFETCH_DISTANCE && !stack.value.empty?
@@ -529,22 +477,17 @@ module GC::Immix
         object_head = (object_head &+ 1) & mask
         object_count &-= 1
 
-        if range.start.address &- heap_start >= heap_size &&
-           (direct_roots || range.start.address & RUNNING != 0)
+        if range.start.address &- heap_start >= heap_size
           scan_root_words(stack, range)
           next
         end
 
         p = range.start.as(UInt64*)
         stop = range.stop.as(UInt64*)
-        found = 0_u64 # (counted with -Dgc_mark_stats)
         while p < stop
           offset = p.value &- heap_start
           p += 1
           next unless offset < heap_size
-          {% if flag?(:gc_mark_stats) %}
-            found &+= 1
-          {% end %}
           LibGCImmix.prefetch(metadata_address(offset), 1, 3, 1)
           if pointer_count == PREFETCH_DISTANCE
             mark_offset(stack, pointers[pointer_head.to_i64!])
@@ -555,30 +498,7 @@ module GC::Immix
             pointer_count &+= 1
           end
         end
-        {% if flag?(:gc_mark_stats) %}
-          words = (range.stop.address &- range.start.address) >> 3
-          stack.value.scanned_words = stack.value.scanned_words &+ words
-          stack.value.found_pointers = stack.value.found_pointers &+ found
-          unless range.start.address &- heap_start < heap_size
-            stack.value.root_words = stack.value.root_words &+ words
-            stack.value.root_pointers = stack.value.root_pointers &+ found
-          end
-        {% end %}
       end
-    end
-
-    # Sums and resets the `drain` counts (`-Dgc_mark_stats`).
-    def self.take_mark_counts : {UInt64, UInt64, UInt64, UInt64}
-      words = found = root_words = root_found = 0_u64
-      Markers.count.times do |i|
-        s = Markers.stack(i)
-        words &+= s.value.scanned_words
-        found &+= s.value.found_pointers
-        root_words &+= s.value.root_words
-        root_found &+= s.value.root_pointers
-        s.value.scanned_words = s.value.found_pointers = s.value.root_words = s.value.root_pointers = 0_u64
-      end
-      {words, found, root_words, root_found}
     end
 
     # The address of the metadata that resolving and marking the heap
@@ -596,7 +516,7 @@ module GC::Immix
   end
 
   # Parallel marking. Marker 0 is the collecting thread; markers 1+ are helper
-  # threads (raw pthreads, never registered: they don't allocate, their stacks
+  # threads (`OS.spawn_helper`, never registered: they don't allocate, their stacks
   # hold no roots), each with its own mark stack. Work spreads through a shared
   # pool (dry markers become *hungry*; busy ones move half their stack over).
   # Marking claims an object's mark bit atomically; it ends when no marker is
@@ -638,39 +558,24 @@ module GC::Immix
       end
     end
 
-    # PthreadMutexT is 40 bytes on x86-64 and 48 on aarch64. Keep Pool at
-    # 128 bytes on both: 40 + 32 + 4 + 6 words + tail padding there, and
-    # 48 + 32 + 4 + 5 words + tail padding on aarch64. The compile-time size
-    # assertions turn a padding change that reintroduces overlap into an error.
-    POOL_PADDING_WORDS_X86_64  = 6
-    POOL_PADDING_WORDS_AARCH64 = 5
-    {% if flag?(:aarch64) %}
-      alias PoolPadding = StaticArray(UInt64, POOL_PADDING_WORDS_AARCH64)
-      {% unless 48 + 32 + 4 + 4 + POOL_PADDING_WORDS_AARCH64 * 8 == 128 %}
-        {% raise "Markers::Pool layout must total 128 bytes on aarch64" %}
-      {% end %}
-    {% else %}
-      alias PoolPadding = StaticArray(UInt64, POOL_PADDING_WORDS_X86_64)
-      {% unless 40 + 32 + 4 + 4 + POOL_PADDING_WORDS_X86_64 * 8 == 128 %}
-        {% raise "Markers::Pool layout must total 128 bytes on x86-64" %}
-      {% end %}
-    {% end %}
+    # Where `Pool` and `Counters` start behind `Polled` in `@@shared`. (The size of
+    # a lock depends on the system, so nothing pads `Pool`; a spec checks its size.)
+    POOL_OFFSET     = 128_u64
+    COUNTERS_OFFSET = 256_u64
 
     # The work pool and the number of active markers, under `lock`.
     struct Pool
-      @lock : LibC::PthreadMutexT
+      @lock : OS::Mutex
       @pool : Stack(ScanRange)
       @active : Int32
-      @padding : PoolPadding
 
       def initialize
-        @lock = uninitialized LibC::PthreadMutexT
+        @lock = OS::Mutex.new
         @pool = Stack(ScanRange).new
         @active = 0
-        @padding = PoolPadding.new(0_u64)
       end
 
-      def lock : LibC::PthreadMutexT*
+      def lock : OS::Mutex*
         pointerof(@lock)
       end
 
@@ -751,7 +656,7 @@ module GC::Immix
     # The marker count for the `GC_MARKERS` value *requested* (0: unset).
     def self.default_count(requested : UInt64) : UInt64
       return Math.min(requested, MAX_MARKERS.to_u64) if requested != 0
-      count = Math.min(available_cpus, DEFAULT_MAX_MARKERS.to_u64)
+      count = Math.min(OS.available_cpus, DEFAULT_MAX_MARKERS.to_u64)
       # markers beyond the quota use it up in a burst, and then the whole
       # program waits for the next period
       count = Math.min(count, OS.cpu_quota) if count > 1
@@ -790,25 +695,17 @@ module GC::Immix
 
     @[AlwaysInline]
     def self.pool : Pool*
-      Pointer(Pool).new(shared_base &+ sizeof(Polled))
+      Pointer(Pool).new(shared_base &+ POOL_OFFSET)
     end
 
     @[AlwaysInline]
     def self.counters : Counters*
-      Pointer(Counters).new(shared_base &+ sizeof(Polled) &+ sizeof(Pool))
+      Pointer(Counters).new(shared_base &+ COUNTERS_OFFSET)
     end
 
     @[AlwaysInline]
     def self.main_stack : MarkStack*
       stack(0)
-    end
-
-    private def self.available_cpus : UInt64
-      mask = uninitialized StaticArray(UInt64, 16) # 1024 CPUs
-      return 1_u64 unless LibGCImmix.sched_getaffinity(0, sizeof(typeof(mask)), mask.to_unsafe.as(Void*)) == 0
-      count = 0_u64
-      mask.each { |word| count &+= word.popcount.to_u64! }
-      count
     end
 
     # Prepares a collection with *wanted* markers (at most `count`); must be
@@ -817,7 +714,7 @@ module GC::Immix
     def self.prepare(wanted : Int32) : Nil
       main_stack.value.clear
       while @@workers < wanted - 1
-        break unless spawn_worker(@@workers + 1)
+        break unless OS.spawn_helper(@@workers + 1)
         @@workers += 1
       end
       @@phase_markers = Math.min(wanted, @@workers + 1)
@@ -828,24 +725,6 @@ module GC::Immix
     # they share needs repair.
     def self.forget_workers : Nil
       @@workers = 0
-    end
-
-    private def self.spawn_worker(index : Int32) : Bool
-      # helpers must not handle signals: block all of them, so the new
-      # thread inherits the mask
-      all = uninitialized LibC::SigsetT
-      old = uninitialized LibC::SigsetT
-      LibC.sigfillset(pointerof(all))
-      LibC.pthread_sigmask(LibGCImmix::SIG_BLOCK, pointerof(all), pointerof(old))
-      thread = uninitialized LibC::PthreadT
-      ret = LibC.pthread_create(pointerof(thread), nil, ->(arg : Void*) {
-        Markers.worker_main(arg.address.to_i32!)
-        Pointer(Void).null
-      }, Pointer(Void).new(index.to_u64))
-      LibC.pthread_sigmask(LibC::SIG_SETMASK, pointerof(old), nil)
-      return false unless ret == 0
-      LibC.pthread_detach(thread)
-      true
     end
 
     # :nodoc:
@@ -966,8 +845,19 @@ module GC::Immix
       spins = 0
       until Atomics.load(counters.value.joined) == 0
         spins += 1
-        spins < 100 ? Intrinsics.pause : LibC.sched_yield
+        back_off(spins)
       end
+    end
+
+    # Waits a bit for other markers, for the *spins*th time.
+    @[AlwaysInline]
+    private def self.back_off(spins : Int32) : Nil
+      {% if flag?(:bsd) && !flag?(:darwin) %}
+        # On FreeBSD, yielding doesn't let a thread run that has less priority. With fewer
+        # CPUs than markers, the waiting ones kept the one with the work from running.
+        return OS.nap if spins >= 200
+      {% end %}
+      spins < 100 ? Intrinsics.pause : OS.yield
     end
 
     # Marks until marking is complete. The collecting thread counts as active
@@ -989,16 +879,17 @@ module GC::Immix
     end
 
     # Moves the oldest half of *stack* (at most `SHARE_MAX` entries) to the
-    # pool.
+    # pool. (Inlined into `Heap.drain`, it costs that registers.)
+    @[NoInline]
     def self.share(stack : MarkStack*) : Nil
       shared = pool
-      LibC.pthread_mutex_lock(shared.value.lock)
-      n = Math.min(stack.value.size // 2, SHARE_MAX.to_u64)
+      shared.value.lock.value.lock
+      n = Math.min(stack.value.size.unsafe_div(2), SHARE_MAX.to_u64)
       work = shared.value.pool
       # a full pool keeps the work where it is
       stack.value.take_oldest(n) { |range| work.value.push(range) } if work.value.room?(n)
       Atomics.store(polled.value.pool_size, work.value.size)
-      LibC.pthread_mutex_unlock(shared.value.lock)
+      shared.value.lock.value.unlock
     end
 
     # Moves a fair share of the pool to *stack*; pool lock must be held.
@@ -1006,7 +897,7 @@ module GC::Immix
       work = pool.value.pool
       size = work.value.size
       return false if size == 0
-      n = Math.max(size // (polled.value.hungry.value &+ 1).to_u64, 1_u64)
+      n = Math.max(size.unsafe_div((polled.value.hungry.value &+ 1).to_u64), 1_u64)
       n.times do |i|
         range = work.value.pop
         if i == 0
@@ -1026,36 +917,36 @@ module GC::Immix
       shared = pool
       state = polled
       count = shared.value.active
-      LibC.pthread_mutex_lock(shared.value.lock)
+      shared.value.lock.value.lock
       if take(stack)
         count.value += 1 unless active
-        LibC.pthread_mutex_unlock(shared.value.lock)
+        shared.value.lock.value.unlock
         return true
       end
       count.value -= 1 if active
       if count.value == 0
         Atomics.store(state.value.done, 1)
-        LibC.pthread_mutex_unlock(shared.value.lock)
+        shared.value.lock.value.unlock
         return false
       end
       Atomics.store(state.value.hungry, state.value.hungry.value + 1)
-      LibC.pthread_mutex_unlock(shared.value.lock)
+      shared.value.lock.value.unlock
 
       spins = 0
       loop do
         return false if Atomics.load(state.value.done) != 0
         if Atomics.load_relaxed(state.value.pool_size) != 0
-          LibC.pthread_mutex_lock(shared.value.lock)
+          shared.value.lock.value.lock
           if take(stack)
             count.value += 1
             Atomics.store(state.value.hungry, state.value.hungry.value - 1)
-            LibC.pthread_mutex_unlock(shared.value.lock)
+            shared.value.lock.value.unlock
             return true
           end
-          LibC.pthread_mutex_unlock(shared.value.lock)
+          shared.value.lock.value.unlock
         end
         spins += 1
-        spins < 100 ? Intrinsics.pause : LibC.sched_yield
+        back_off(spins)
       end
     end
   end

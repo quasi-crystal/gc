@@ -133,7 +133,53 @@ describe GC::Immix::LargeObjectSpace do
     los.age_free_runs
     los.page_address(a).value.should_not eq(0)
     los.age_free_runs(release: true)
+    GC::Immix::OS.recommit(los.page_address(a), 4096_u64 * 16).should be_true
     los.page_address(a).value.should eq(0)
+    los.verify
+  end
+
+  # (Where returned memory must be committed again, forgetting that crashes.)
+  it "uses returned memory again, also after merging it with other runs" do
+    los = new_los
+    fill = ->(page : UInt32, pages : Int32) { los.page_address(page).to_slice(pages * 4096).fill(42_u8) }
+    zero = ->(page : UInt32, pages : Int32) { los.page_address(page).to_slice(pages * 4096).all?(&.zero?) }
+    a, b, c, last = {20, 20, 20, 1}.map { |pages| los.alloc(pages, false, 0).tap { |page| fill.call(page, pages) } }
+    los.free(b)
+    los.age_free_runs(release: true)
+    # a dirty run with returned pages in its middle
+    los.free(a)
+    los.free(c)
+    los.verify
+
+    los.alloc(30, false, 0).should eq(a)
+    zero.call(a, 30).should be_true
+    fill.call(a, 30)
+    # the rest: the object grows into some of it, another one takes what is left
+    los.grow(a, 35, 0).should be_true
+    fill.call(a, 35)
+    d = los.alloc(25, false, 0)
+    d.should eq(a + 35)
+    zero.call(d, 25).should be_true
+    fill.call(d, 25)
+
+    # all of it is returned, and the top goes down
+    {a, d, last}.each { |page| los.free(page) }
+    los.age_free_runs(release: true)
+    los.top.should eq(1)
+    los.verify
+    e = los.alloc(100, false, 0)
+    zero.call(e, 100).should be_true
+    fill.call(e, 100)
+
+    # a returned run at the top that merged with a dirty one, extended
+    los.free(e)
+    x, y = los.alloc(20, false, 0), los.alloc(20, false, 0)
+    los.free(x)
+    los.age_free_runs(release: true)
+    los.free(y)
+    los.alloc(300, false, 0).should eq(x)
+    zero.call(x, 300).should be_true
+    fill.call(x, 300)
     los.verify
   end
 

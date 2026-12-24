@@ -17,6 +17,9 @@ module GC::Immix
     CLEAN  = 4_u8 # free run whose memory reads as zero
     # has (had) a finalizer or contains a weak link (see `Heap.track_object`)
     TRACKED = 8_u8
+    # free run with pages that need `OS.recommit` (only if `OS::DECOMMITS`). It
+    # can be dirty: free runs are merged.
+    DECOMMITTED = 16_u8
 
     property kind : PageKind
     property flags : UInt8
@@ -60,7 +63,7 @@ module GC::Immix
     # ones are often I/O buffers whose memory is hardly touched: with 1000 idle
     # connections, huge pages would make all of it resident.
     HUGE_PAGE_OBJECT_PAGES = 32_u32
-    PAGES_PER_HUGE_PAGE    = (HUGE_PAGE_SIZE >> PAGE_SHIFT).to_u32!
+    PAGES_PER_HUGE_PAGE    = HUGE_PAGE_SIZE >> PAGE_SHIFT
 
     getter base : UInt8*
     getter max_pages : UInt32
@@ -183,13 +186,15 @@ module GC::Immix
         next_entry = entry(after)
         return {false, false} unless next_entry.value.kind.free?
         run = next_entry.value.count
+        flags = next_entry.value.flags
+        return {false, false} unless recommit(after, Math.min(run, extra), flags)
         if run < extra
           return {false, false} unless after &+ run == @top && extend_top(extra &- run, limit) != 0
         end
-        clean = next_entry.value.flags & PageEntry::CLEAN != 0
+        clean = flags & PageEntry::CLEAN != 0
         age = next_entry.value.age
         unlink(after)
-        insert_free(after &+ extra, run &- extra, clean, age) if run > extra
+        insert_free(after &+ extra, run &- extra, flags, age) if run > extra
       end
 
       i = current
@@ -222,7 +227,7 @@ module GC::Immix
     def free(page : UInt32) : Nil
       pages = entry(page).value.count
       Debug.poison(page_address(page), pages.to_u64 << PAGE_SHIFT)
-      release_run(page, pages, clean: false)
+      release_run(page, pages)
     end
 
     # Marks the object whose head page is *page*; false if already marked.
@@ -309,9 +314,10 @@ module GC::Immix
             e.value.age = age
             next
           end
-          if OS.discard(page_address(page), pages.to_u64 << PAGE_SHIFT)
-            e.value.flags = PageEntry::CLEAN
-            entry(page &+ pages &- 1).value.flags = PageEntry::CLEAN
+          if OS.decommit(page_address(page), pages.to_u64 << PAGE_SHIFT)
+            flags = OS::DECOMMITS ? PageEntry::CLEAN | PageEntry::DECOMMITTED : PageEntry::CLEAN
+            e.value.flags = flags
+            entry(page &+ pages &- 1).value.flags = flags
           end
         end
         cls += 1
@@ -323,6 +329,7 @@ module GC::Immix
         unlink(first)
         clear_run_endpoints(first, @top &- first)
         @top = first
+        @committed_pages = first if OS::DECOMMITS && first < @committed_pages
       end
     end
 
@@ -364,13 +371,23 @@ module GC::Immix
       if @top > 1 && (t = entry(@top &- 1)).value.kind.free?
         run = t.value.count
         first = @top &- run
+        # (`take_free` only leaves a sufficient one if it can't be committed)
+        return {0_u32, false} if run >= pages
+        flags = entry(first).value.flags
+        return {0_u32, false} unless recommit(first, run, flags)
         return {0_u32, false} if extend_top(pages &- run, limit) == 0
-        clean = entry(first).value.flags & PageEntry::CLEAN != 0
         unlink(first)
-        {first, clean}
+        {first, flags & PageEntry::CLEAN != 0}
       else
         {extend_top(pages, limit), true}
       end
+    end
+
+    # Makes the first *pages* pages of a free run with *flags* usable. The run
+    # stays as it is: committing them again later does no harm.
+    @[AlwaysInline]
+    private def recommit(page : UInt32, pages : UInt32, flags : UInt8) : Bool
+      flags & PageEntry::DECOMMITTED == 0 || OS.recommit(page_address(page), pages.to_u64 << PAGE_SHIFT)
     end
 
     private def extend_top(pages : UInt32, limit : UInt64) : UInt32
@@ -388,15 +405,17 @@ module GC::Immix
       page
     end
 
-    # Returns a run of pages to the free lists, coalescing with neighbouring
-    # free runs, or lowers the top if the run ends there.
-    private def release_run(page : UInt32, pages : UInt32, clean : Bool) : Nil
+    # Returns a run of dirty pages to the free lists, coalescing with neighbouring
+    # free runs. (One at the top is given back once it has aged, see
+    # `age_free_runs`.)
+    private def release_run(page : UInt32, pages : UInt32) : Nil
       # invalidate the head so that stale body entries can't resolve to it
       entry(page).value.kind = PageKind::Unused
+      flags = 0_u8
 
       after = page &+ pages
       if after < @top && (n = entry(after)).value.kind.free?
-        clean &&= n.value.flags & PageEntry::CLEAN != 0
+        flags |= n.value.flags & PageEntry::DECOMMITTED
         pages &+= n.value.count
         unlink(after)
       end
@@ -404,20 +423,12 @@ module GC::Immix
       # coalesce with the preceding run (its last page holds the run's length)
       if page > 1 && (p = entry(page &- 1)).value.kind.free?
         first = page &- p.value.count
-        clean &&= entry(first).value.flags & PageEntry::CLEAN != 0
+        flags |= entry(first).value.flags & PageEntry::DECOMMITTED
         pages &+= entry(first).value.count
         unlink(first)
         page = first
       end
-
-      if page &+ pages == @top && clean
-        # a clean run that ends at the top: give it back entirely (a dirty
-        # one is given back once it has aged, see `age_free_runs`)
-        clear_run_endpoints(page, pages)
-        @top = page
-      else
-        insert_free(page, pages, clean)
-      end
+      insert_free(page, pages, flags)
     end
 
     # Resets only the two endpoint entries of a run; interior entries are
@@ -434,8 +445,7 @@ module GC::Immix
       Math.min(EXACT_CLASSES &+ ((log &- 5) << 3) &+ ((pages >> (log &- 3)) & 7).to_i32!, CLASSES - 1)
     end
 
-    private def insert_free(page : UInt32, pages : UInt32, clean : Bool, age : UInt8 = 0_u8) : Nil
-      flags = clean ? PageEntry::CLEAN : 0_u8
+    private def insert_free(page : UInt32, pages : UInt32, flags : UInt8, age : UInt8 = 0_u8) : Nil
       head = entry(page)
       head.value.kind = PageKind::Free
       head.value.count = pages
@@ -478,12 +488,12 @@ module GC::Immix
           page = link &- 1
           e = entry(page)
           run = e.value.count
-          if run >= pages
-            clean = e.value.flags & PageEntry::CLEAN != 0
+          flags = e.value.flags
+          if run >= pages && recommit(page, pages, flags)
             age = e.value.age
             unlink(page)
-            insert_free(page &+ pages, run &- pages, clean, age) if run > pages
-            return {page, clean}
+            insert_free(page &+ pages, run &- pages, flags, age) if run > pages
+            return {page, flags & PageEntry::CLEAN != 0}
           end
           link = e.value.next
         end

@@ -8,10 +8,6 @@
 # Requiring this file does not touch the public `GC` API, so unit specs can
 # load the core on top of the regular (Boehm) GC.
 
-require "c/fcntl"
-require "c/stdio"
-require "c/sys/resource"
-require "c/time"
 require "./immix/lib_c"
 require "./immix/config"
 require "./immix/atomics"

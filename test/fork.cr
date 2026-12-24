@@ -15,6 +15,10 @@ end
 
 IMMIX = {{ GC.has_constant?(:Immix) }}
 
+# Seconds until a child counts as hanging. (Under stress, some took 170 s in a FreeBSD VM
+# with 4 CPUs and four such tests at once.)
+CHILD_TIME = {{ flag?(:linux) ? "30_u32".id : "240_u32".id }}
+
 lib LibForkTest
   fun alarm(seconds : UInt32) : UInt32
   fun pthread_attr_init(attr : LibC::PthreadAttrT*) : Int32
@@ -65,7 +69,7 @@ class Forking
     return unless Forking.armed?
     Forking.armed = false
     Forking.pid = LibC.fork
-    LibForkTest.alarm(30) if Forking.pid == 0
+    LibForkTest.alarm(CHILD_TIME) if Forking.pid == 0
   end
 end
 
@@ -155,7 +159,7 @@ module Test
   def self.fork_child(& : -> Int32) : Int32
     pid = LibC.fork
     if pid == 0
-      LibForkTest.alarm(30)
+      LibForkTest.alarm(CHILD_TIME)
       LibC._exit(yield)
     end
     pid
@@ -475,7 +479,7 @@ module Test
   end
 
   def self.run : Nil
-    LibForkTest.alarm(300)
+    LibForkTest.alarm(CHILD_TIME * 5)
     # a fiber of the stdlib would wait for the children
     LibC.signal(LibC::SIGCHLD, LibC::SIG_DFL)
     # children crash or hang in most of this with Boehm

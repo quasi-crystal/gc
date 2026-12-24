@@ -317,6 +317,7 @@ describe GC::Immix::ImmixSpace do
       space.sweep
     end
     space.info(block).value.dirty?.should be_false
+    GC::Immix::OS.recommit(space.block_address(block), GC::Immix::BLOCK_SIZE.to_u64).should be_true
     ptr.value.should eq(0)
 
     other = space.pop_free(false, 0)
@@ -343,9 +344,10 @@ describe GC::Immix::ImmixSpace do
     space.rebuild_lists(aging: false, release: true)
 
     space.info((space.granule(dead) >> 11).to_u32).value.dirty?.should be_false
+    GC::Immix::OS.recommit(space.block_address((space.granule(dead) >> 11).to_u32), GC::Immix::BLOCK_SIZE.to_u64).should be_true
     dead.value.should eq(0)
     Slice.new(sparse, 64).all?(42_u8).should be_true
-    (sparse + 16384).value.should eq(0)
+    (sparse + 16384).value.should eq(0) unless GC::Immix::OS::DECOMMITS # (undefined there)
     # its holes don't read as zero all over
     space.info((space.granule(sparse) >> 11).to_u32).value.dirty?.should be_true
   end
@@ -434,7 +436,7 @@ describe GC::Immix::ImmixSpace do
       (sparse + page).value.should eq(resident)
     end
     sweep.call
-    if page < 16384
+    if page < 16384 && !GC::Immix::OS::DECOMMITS # (undefined there)
       (sparse + page).value.should eq(0)
       (sparse + 16 + 16384 + page).value.should eq(0)
     end
@@ -455,8 +457,10 @@ end
 describe GC::Immix::ThreadState do
   it "keeps each allocator in a cache line of its own" do
     sizeof(GC::Immix::Allocator).should eq(64)
-    # followed by the stdlib's 8-byte `Thread.current_thread`
-    ((sizeof(GC::Immix::ThreadState) + 8) % 64).should eq(0)
+    {% unless GC::Immix::Threads.has_constant?(:STATE_ALIGNMENT) %}
+      # followed by the stdlib's 8-byte `Thread.current_thread`
+      ((sizeof(GC::Immix::ThreadState) + 8) % 64).should eq(0)
+    {% end %}
     state = GC::Immix::ThreadState.new
     (state.allocator(true).address - state.allocator(false).address).should eq(64)
   end

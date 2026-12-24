@@ -12,8 +12,8 @@ module GC::Immix
   # Immix blocks: the unit of allocation from the global pool.
   BLOCK_SHIFT            = 15
   BLOCK_SIZE             = 1 << BLOCK_SHIFT
-  GRANULES_PER_BLOCK     = BLOCK_SIZE // GRANULE_SIZE
-  BITMAP_WORDS_PER_BLOCK = GRANULES_PER_BLOCK // 64
+  GRANULES_PER_BLOCK     = 1 << (BLOCK_SHIFT - GRANULE_SHIFT)
+  BITMAP_WORDS_PER_BLOCK = GRANULES_PER_BLOCK >> 6
 
   # Shift and mask to convert between granule indices and block indices.
   BLOCK_GRANULE_SHIFT = BLOCK_SHIFT - GRANULE_SHIFT
@@ -44,7 +44,7 @@ module GC::Immix
 
   # Recyclable blocks with at least this many granules in holes return the pages
   # in them to the OS too. Fuller ones aren't worth splitting a huge page.
-  DISCARD_HOLE_GRANULES = GRANULES_PER_BLOCK // 2
+  DISCARD_HOLE_GRANULES = GRANULES_PER_BLOCK >> 1
 
   # How far past a to-be-cleared allocation the allocator zeroes its hole
   # (zeroing ahead in chunks is as cheap as zeroing whole holes).
@@ -89,15 +89,15 @@ module GC::Immix
   # weak link, which `Heap.free` leaves to its locked path.
   FREE_FILTER_BITS        = 16384
   FREE_FILTER_INDEX_SHIFT =    14 # log2(FREE_FILTER_BITS)
-  FREE_FILTER_WORDS       = FREE_FILTER_BITS // 64
+  FREE_FILTER_WORDS       = FREE_FILTER_BITS >> 6
 
   # The hole size (in granules) blocks of *hole_class* are guaranteed to have.
   # A method, not a tuple constant: those initialize lazily, which allocates.
   @[AlwaysInline]
   def self.hole_class_granules(hole_class) : UInt32
     case hole_class
-    when 0 then (MEDIUM_OBJECT_SIZE // GRANULE_SIZE).to_u32
-    when 1 then (MEDIUM_OBJECT_SIZE // GRANULE_SIZE // 2).to_u32
+    when 0 then (MEDIUM_OBJECT_SIZE >> GRANULE_SHIFT).to_u32
+    when 1 then (MEDIUM_OBJECT_SIZE >> GRANULE_SHIFT >> 1).to_u32
     else        MIN_HOLE_GRANULES.to_u32
     end
   end
@@ -156,9 +156,9 @@ module GC::Immix
   # (the kernel only backs fully mapped, aligned 2 MiB ranges with them).
   COMMIT_CHUNK = HUGE_PAGE_SIZE
 
-  BLOCK_GROWTH = COMMIT_CHUNK // BLOCK_SIZE
+  BLOCK_GROWTH = COMMIT_CHUNK >> BLOCK_SHIFT
 
-  BLOCKS_PER_HUGE_PAGE = HUGE_PAGE_SIZE // BLOCK_SIZE
+  BLOCKS_PER_HUGE_PAGE = HUGE_PAGE_SIZE >> BLOCK_SHIFT
 
   {% unless flag?(:bits64) %}
     {% raise "gc: only 64-bit targets are supported for now" %}
@@ -193,12 +193,6 @@ module GC::Immix
   #   `madvise`-mode THP), 0 doesn't.
   # - `GC_STRESS`: collect every N allocation slow paths (debugging aid).
   # - `GC_DEBUG_STATS`: print statistics after each collection.
-  # - `GC_FREE_MODE` (measurement): 0 lock only, 1 adds the LIFO path, 2 the
-  #   free lists.
-  # - `GC_LAZY_ROOTS` (measurement): 0 scans every root range eagerly, 1 pushes
-  #   suspended fibers' stacks onto the mark stack when several markers take
-  #   part, 2 also other threads' stacks and TLS, 3 scans pushed ranges with a
-  #   direct scanner (see `Heap.scan_root_words`).
   # - `GC_DEBUG_NO_FREE`: ignore explicit frees.
   # - `GC_DEBUG_VERIFY`: after marking, check that marked objects only
   #   reference marked objects (`-Dgc_debug` builds only).
@@ -215,8 +209,6 @@ module GC::Immix
     property? huge_pages : Bool
     property print_stats : Bool
     property? no_free : Bool
-    property free_mode : UInt64
-    property lazy_roots : UInt64
     property? verify_marking : Bool
 
     def initialize
@@ -232,8 +224,6 @@ module GC::Immix
       @huge_pages = true
       @print_stats = false
       @no_free = false
-      @free_mode = 2_u64
-      @lazy_roots = 3_u64
       @verify_marking = false
     end
 
@@ -253,8 +243,6 @@ module GC::Immix
       @huge_pages = Options.env_size("GC_HUGE_PAGES", 1_u64) != 0
       @print_stats = !LibC.getenv("GC_DEBUG_STATS").null?
       @no_free = !LibC.getenv("GC_DEBUG_NO_FREE").null?
-      @free_mode = Math.min(Options.env_size("GC_FREE_MODE", @free_mode), 2_u64)
-      @lazy_roots = Math.min(Options.env_size("GC_LAZY_ROOTS", @lazy_roots), 3_u64)
       @verify_marking = !LibC.getenv("GC_DEBUG_VERIFY").null?
 
       # Check before aligning: align_up wraps at UInt64::MAX, and rounding an
@@ -289,7 +277,7 @@ module GC::Immix
       digits = 0
       while (c = str.value) >= '0'.ord && c <= '9'.ord
         digit = (c - '0'.ord).to_u64
-        return default if value > (UInt64::MAX - digit) // 10
+        return default if value > (UInt64::MAX - digit).unsafe_div(10)
         value = value * 10 + digit
         digits += 1
         str += 1

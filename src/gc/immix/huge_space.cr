@@ -105,7 +105,7 @@ module GC::Immix
 
     # Every slot takes at least `MIN_CAPACITY` of the space.
     def self.max_slots(size : UInt64) : UInt64
-      Math.min(size // MIN_CAPACITY, MAX_SLOTS.to_u64)
+      Math.min(size.unsafe_div(MIN_CAPACITY), MAX_SLOTS.to_u64)
     end
 
     # The bytes a space of *size* bytes reserves besides it.
@@ -117,7 +117,7 @@ module GC::Immix
     # are aligned to their size, and the first is never used.
     def fits?(size : UInt64) : Bool
       cls = HugeSpace.size_class(size)
-      cls >= 0 && (MIN_CAPACITY << cls) <= @size // 2
+      cls >= 0 && (MIN_CAPACITY << cls) <= @size.unsafe_div(2)
     end
 
     @[AlwaysInline]
@@ -165,7 +165,7 @@ module GC::Immix
     # The slot class for *size*, or -1 if `HUGE_SLACK * size` overflows or no
     # class is large enough.
     def self.size_class(size : UInt64) : Int32
-      return -1 if size > UInt64::MAX // HUGE_SLACK.to_u64
+      return -1 if size > UInt64::MAX.unsafe_div(HUGE_SLACK.to_u64)
       wanted = size &* HUGE_SLACK.to_u64
       cls = 0
       while cls < CLASSES && (MIN_CAPACITY << cls) < wanted
@@ -401,11 +401,13 @@ module GC::Immix
     end
 
     # Returns the memory past the object in *s* (all of it if free) to the
-    # OS; it stays committed and reads as zero.
+    # OS; it reads as zero.
     private def discard(s : HugeSlot*) : Nil
       keep = s.value.size
       return unless s.value.dirty > keep
-      return unless OS.discard(Pointer(UInt8).new(s.value.start &+ keep), s.value.dirty &- keep)
+      stop = OS::DECOMMITS ? s.value.committed : s.value.dirty
+      return unless OS.decommit(Pointer(UInt8).new(s.value.start &+ keep), stop &- keep)
+      s.value.committed = keep if OS::DECOMMITS
       @cached_bytes &-= s.value.dirty if s.value.flags & HugeSlot::LIVE == 0
       set_dirty(s, keep)
       s.value.age = 0_u8
@@ -452,7 +454,7 @@ module GC::Immix
       # address bits and evict each other from the L1 cache (way predictors
       # tag lines with a hash of address bits).
       steps = (capacity >> 2) >> CHUNK_SHIFT
-      color = ((index &* 0x9E3779B9_u32) >> 16).to_u64 % (steps &+ 1)
+      color = ((index &* 0x9E3779B9_u32) >> 16).to_u64.unsafe_mod(steps &+ 1)
       s.value.start = @base.address &+ offset &+ (color << CHUNK_SHIFT)
       s.value.capacity = capacity &- (color << CHUNK_SHIFT)
       s.value.size_class = cls.to_u8!
@@ -491,7 +493,7 @@ module GC::Immix
     end
 
     private def index_of(s : HugeSlot*) : UInt32
-      ((s.address &- @slots.base.address) // sizeof(HugeSlot)).to_u32!
+      ((s.address &- @slots.base.address).unsafe_div(sizeof(HugeSlot))).to_u32!
     end
   end
 end

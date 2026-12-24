@@ -10,3 +10,4 @@
 /bench/build/
 /test/build/
 /test/fault_injection/build/
+__pycache__/

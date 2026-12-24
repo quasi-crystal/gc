@@ -1,0 +1,92 @@
+# The specs of the standard library, with the Boehm GC and with this one.
+name: std_spec
+
+on:
+  push:
+    branches: ["ci/std*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS arm64, os: macos-26 }
+          - { name: macOS x86_64, os: macos-26-intel }
+          - { name: Windows x86_64, os: windows-2025-vs2026 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: crystal-lang/crystal
+          ref: 3462c0774d5353a76c5f95cf51cea597ba7b8f29 # 1.22.3
+          path: crystal
+          persist-credentials: false
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: "1.22.3"
+      - name: Libraries (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 30
+        run: |
+          # (Homebrew may have to compile what it updates on Intel.)
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          for name in gmp libyaml libxml2 openssl@3 pkgconf; do
+            brew list --versions $name || brew install $name
+          done
+          for name in libxml2 openssl@3; do
+            paths="$(brew --prefix $name)/lib/pkgconfig:$paths"
+          done
+          echo "PKG_CONFIG_PATH=$paths" >> "$GITHUB_ENV"
+      - name: Libraries (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgmp-dev libyaml-dev libxml2-dev libssl-dev libz-dev libpcre2-dev gdb lld
+      - name: Specs
+        env:
+          # Ubuntu's ld (2.42, arm64) writes broken symbol versions into a program this big
+          TEST_FLAGS: ${{ runner.os == 'Linux' && '--link-flags=-fuse-ld=lld' || '' }}
+        run: |
+          crystal --version
+          python=$(command -v python3 || command -v python)
+          BUILD_DIR="$(mktemp -d)" "$python" test/ports/std_spec.py crystal
+
+  freebsd:
+    name: FreeBSD x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: crystal-lang/crystal
+          ref: 3462c0774d5353a76c5f95cf51cea597ba7b8f29 # 1.22.3
+          path: crystal
+          persist-credentials: false
+      - uses: vmactions/freebsd-vm@f0552d3b69211736abd97f02ff3d4674c56b73b1 # v1.5.5
+        with:
+          release: "15"
+          mem: 12288
+          copyback: false
+          prepare: pkg install -y crystal python3 gdb pkgconf gmp libyaml libxml2
+          run: |
+            crystal --version
+            mkdir -p /tmp/gangue
+            BUILD_DIR=/tmp/gangue python3 test/ports/std_spec.py crystal

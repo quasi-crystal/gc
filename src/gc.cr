@@ -5,10 +5,6 @@
 # 2012-2026 Manas Technology Solutions, licensed under Apache-2.0 WITH
 # Swift-exception, and were changed for Gangue: see NOTICE.md.
 
-{% unless flag?(:unix) %}
-  {% raise "gc: only unix targets are supported for now" %}
-{% end %}
-
 require "crystal/system/print_error"
 require "./gc/immix"
 

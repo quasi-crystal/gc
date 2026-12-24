@@ -88,7 +88,7 @@ module GC::Immix
     def self.report(address : UInt64) : Nil
       snapshot = Atomics.load(pointerof(@@next_ticket))
       n = snapshot < SIZE ? snapshot : SIZE.to_u64
-      LibC.dprintf(2, "GC free trace: %llu frees recorded, looking for 0x%llx\n", snapshot, address)
+      Debug.print("GC free trace: %llu frees recorded, looking for 0x%llx\n", snapshot, address)
       return if n == 0
       entries = self.entries
       found = 0
@@ -114,7 +114,7 @@ module GC::Immix
             # an overwritten entry is skipped rather than printed half-written.
             if Atomics.load(pointerof(e.value.@ticket)) == ticket &&
                Atomics.load(pointerof(e.value.@pointer)) == p
-              LibC.dprintf(2, "-- free #%llu ago: 0x%llx, %llu bytes, %s, thread 0x%llx\n", k, p, size,
+              Debug.print("-- free #%llu ago: 0x%llx, %llu bytes, %s, thread 0x%llx\n", k, p, size,
                 kind_name(kind), thread)
               LibGCImmix.backtrace_symbols_fd(pointerof(frames).as(Void**), FRAMES, 2)
               found += 1

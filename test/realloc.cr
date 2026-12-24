@@ -42,7 +42,7 @@ end
 # Passes a pointer that isn't the start of an object: must abort (and not leave
 # a core dump behind).
 if invalid = ARGV[0]?
-  LibGangueRealloc.prctl(LibGangueRealloc::PR_SET_DUMPABLE, 0_u64)
+  {% if flag?(:linux) %} LibGangueRealloc.prctl(LibGangueRealloc::PR_SET_DUMPABLE, 0_u64) {% end %}
   pointer = GC.malloc(64).as(UInt8*)
   case invalid
   when "interior"  then pointer += 16
@@ -86,9 +86,9 @@ end
     moved != first && {moved, grown}.all? { |p| p[3] == 7 && p[4] == 0 && p[5] == 0 }
   end
 
-  LibGangueRealloc.alarm(20)
+  {% unless flag?(:win32) %} LibGangueRealloc.alarm(20) {% end %}
   check("without the lock", grow_locked)
-  LibGangueRealloc.alarm(0)
+  {% unless flag?(:win32) %} LibGangueRealloc.alarm(0) {% end %}
 {% else %}
   check("without the lock", true)
 {% end %}

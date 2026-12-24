@@ -62,19 +62,19 @@ module GC::Immix
           MAX_STACK_SIZE, markers, space_set, huge_set)
       end
 
-      room = Math.max(available // 4, Math.min(MIN_PROGRAM_ROOM, available // 8 &* 5))
+      room = Math.max(available.unsafe_div(4), Math.min(MIN_PROGRAM_ROOM, available.unsafe_div(8) &* 5))
       budget = available &- Math.min(room, MAX_PROGRAM_ROOM)
-      markers = Math.max(Math.min(markers, available // SPACE_PER_MARKER), 1_u64) unless markers_set
+      markers = Math.max(Math.min(markers, available.unsafe_div(SPACE_PER_MARKER)), 1_u64) unless markers_set
 
       stacks = markers &+ 1 # one per marker and the pool
-      stack = Math.min(budget // STACK_FRACTION // stacks, MAX_STACK_SIZE)
+      stack = Math.min(budget.unsafe_div(STACK_FRACTION).unsafe_div(stacks), MAX_STACK_SIZE)
       stack = Math.max(Immix.align_down(stack, MIN_STACK_SIZE), MIN_STACK_SIZE)
 
       # what is left for the spaces, less their side metadata (under 1/32)
-      heap = saturating_sub(budget, stack &* stacks &+ FIXED_OVERHEAD) // 33 &* 32
+      heap = saturating_sub(budget, stack &* stacks &+ FIXED_OVERHEAD &+ Threads::CAPTURE_SIZE).unsafe_div(33) &* 32
 
       unless space_set
-        space = saturating_sub(heap, huge) // 2
+        space = saturating_sub(heap, huge).unsafe_div(2)
         space = Immix.align_down(Math.min(space, default_space), SPACE_ALIGNMENT)
         space = Math.max(space, MIN_DERIVED_SPACE_SIZE)
       end
@@ -90,20 +90,20 @@ module GC::Immix
     # shrink. The huge space goes first, down to the size of the others.
     def shrink : Bool
       if !@huge_set && @huge_size > @space_size && @huge_size > HUGE_SPACE_ALIGNMENT
-        @huge_size = Immix.align_down(@huge_size // 2, HUGE_SPACE_ALIGNMENT)
+        @huge_size = Immix.align_down(@huge_size.unsafe_div(2), HUGE_SPACE_ALIGNMENT)
         return true
       end
       shrunk = false
       if !@huge_set && @huge_size > 0
-        @huge_size = Immix.align_down(@huge_size // 2, HUGE_SPACE_ALIGNMENT)
+        @huge_size = Immix.align_down(@huge_size.unsafe_div(2), HUGE_SPACE_ALIGNMENT)
         shrunk = true
       end
       if !@space_set && @space_size > MIN_DERIVED_SPACE_SIZE
-        @space_size = Math.max(Immix.align_down(@space_size // 2, SPACE_ALIGNMENT), MIN_DERIVED_SPACE_SIZE)
+        @space_size = Math.max(Immix.align_down(@space_size.unsafe_div(2), SPACE_ALIGNMENT), MIN_DERIVED_SPACE_SIZE)
         shrunk = true
       end
       if @stack_size > MIN_STACK_SIZE
-        @stack_size = Math.max(Immix.align_down(@stack_size // 2, MIN_STACK_SIZE), MIN_STACK_SIZE)
+        @stack_size = Math.max(Immix.align_down(@stack_size.unsafe_div(2), MIN_STACK_SIZE), MIN_STACK_SIZE)
         shrunk = true
       end
       shrunk
@@ -120,7 +120,7 @@ module GC::Immix
       pages = @space_size >> PAGE_SHIFT
       metadata = blocks &* (sizeof(BlockInfo) &+ ImmixSpace::BITMAP_BYTES_PER_BLOCK) &+
                  pages &* sizeof(PageEntry) &+ HugeSpace.metadata_bytes(@huge_size)
-      fixed = HugeSpace::MIN_CAPACITY &+ HUGE_PAGE_SIZE &+ ROOTS_STACK_SIZE
+      fixed = HugeSpace::MIN_CAPACITY &+ HUGE_PAGE_SIZE &+ ROOTS_STACK_SIZE &+ Threads::CAPTURE_SIZE
       stacks = @stack_size &* (@markers &+ 1)
       # each region's alignment and rounding to whole pages: the stacks, six
       # others, and the heap itself

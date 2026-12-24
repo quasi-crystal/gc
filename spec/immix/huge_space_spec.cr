@@ -120,6 +120,12 @@ describe GC::Immix::HugeSpace do
     huge.dirty_bytes.should eq(mib(2))
     a.value.dirty.should eq(0_u64)
     huge.verify
+    # it can be used again, and reads as zero
+    c = huge.alloc(mib(2), true, 0_u64)
+    c.should eq(a)
+    huge.grow(c, mib(4), 0_u64).should be_true
+    Slice.new(Pointer(UInt64).new(c.value.start), (mib(4) // 8).to_i).tap(&.all?(&.zero?).should(be_true)).fill(1_u64)
+    huge.verify
   end
 
   it "fills the gap before an aligned slot with smaller slots" do

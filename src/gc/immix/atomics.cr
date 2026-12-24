@@ -31,6 +31,12 @@ module GC::Immix
       ::Atomic::Ops.atomicrmw(:or, ptr, value, :monotonic, false)
     end
 
+    # Returns the previous value.
+    @[AlwaysInline]
+    def self.exchange(ptr : T*, value : T) : T forall T
+      ::Atomic::Ops.atomicrmw(:xchg, ptr, value, :sequentially_consistent, false)
+    end
+
     # Load without ordering constraints (but free of tearing).
     @[AlwaysInline]
     def self.load_relaxed(ptr : T*) : T forall T

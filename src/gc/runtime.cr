@@ -34,10 +34,20 @@ module GC
   # :nodoc:
   def self.init : Nil
     # the heap initializes itself on the first allocation (before `GC.init`)
-    # and installs the stop-the-world signal handlers
+    # and prepares to stop the other threads
     Immix::Heap.collect_hook = -> { GC.collect_from_allocator }
-    Immix::Threads.fork_hook = -> { GC.forget_other_threads }
-    Immix::Finalization.fiber_hook = -> { Fiber.current?.as(Void*) }
+    {% if flag?(:unix) %}
+      Immix::Threads.fork_hook = -> { GC.forget_other_threads }
+    {% end %}
+    Immix::Finalization.fiber_hook = -> do
+      if thread = Thread.current?
+        fiber = thread.current_fiber?
+        # `Thread#start` is allocating it
+        fiber ? fiber.as(Void*) : Pointer(Void).new(Immix::Finalization::NO_FIBER_YET)
+      else
+        Pointer(Void).null
+      end
+    end
   end
 
   # :nodoc:
@@ -119,7 +129,7 @@ module GC
           next unless fiber = thread.current_fiber?
           state = thread.gc_thread_handler.as(Immix::ThreadState*)
           if state.null?
-            push_lost_fiber(fiber)
+            {% if flag?(:unix) %} push_lost_fiber(fiber) {% end %}
           else
             state.value.scan_bottom = fiber.@stack.bottom
           end
@@ -156,52 +166,54 @@ module GC
     end
   end
 
-  # :nodoc:
-  #
-  # Called in the child of a `fork`, which has only the calling thread, while
-  # the stdlib's lists still have all threads and fibers. The threads that
-  # were lost lose their handler: a new thread may get the same address.
-  #
-  # The fibers they were running can't continue, but the child can reach what
-  # is on their stacks (a fiber about to wait for a channel has its list node
-  # there), so those are still scanned (`push_lost_fiber`). The threads' native
-  # stacks aren't: the C library reuses or unmaps them. Only the initial
-  # stack remains, where the main fiber runs, which any thread may resume.
-  def self.forget_other_threads : Nil
-    @@forked = true
-    current = Thread.current?
-    initial = true # the first thread is the one that started the program
-    Thread.unsafe_each do |thread|
-      unless thread.same?(current)
-        thread.gc_thread_handler = Pointer(Void).null
-        if fiber = thread.current_fiber?
-          pointerof(fiber.@context).value.stack_top = Pointer(Void).null # unknown
+  {% if flag?(:unix) %}
+    # :nodoc:
+    #
+    # Called in the child of a `fork`, which has only the calling thread, while
+    # the stdlib's lists still have all threads and fibers. The threads that
+    # were lost lose their handler: a new thread may get the same address.
+    #
+    # The fibers they were running can't continue, but the child can reach what
+    # is on their stacks (a fiber about to wait for a channel has its list node
+    # there), so those are still scanned (`push_lost_fiber`). The threads' native
+    # stacks aren't: the C library reuses or unmaps them. Only the initial
+    # stack remains, where the main fiber runs, which any thread may resume.
+    def self.forget_other_threads : Nil
+      @@forked = true
+      current = Thread.current?
+      initial = true # the first thread is the one that started the program
+      Thread.unsafe_each do |thread|
+        unless thread.same?(current)
+          thread.gc_thread_handler = Pointer(Void).null
+          if fiber = thread.current_fiber?
+            pointerof(fiber.@context).value.stack_top = Pointer(Void).null # unknown
+          end
+          if !initial && (fiber = thread.main_fiber?)
+            pointerof(fiber.@context).value.stack_top = fiber.@stack.bottom # nothing to scan
+          end
         end
-        if !initial && (fiber = thread.main_fiber?)
-          pointerof(fiber.@context).value.stack_top = fiber.@stack.bottom # nothing to scan
-        end
+        initial = false
       end
-      initial = false
     end
-  end
 
-  # Scans the stack of a fiber that was running on a thread lost in a `fork`.
-  # Its stack pointer is unknown, so the stack starts at its lowest non-zero
-  # word (searched once: the stack doesn't change anymore).
-  private def self.push_lost_fiber(fiber : Fiber) : Nil
-    context = pointerof(fiber.@context)
-    if context.value.stack_top.null?
-      stop = fiber.@stack.bottom.address
-      # the lowest page is a guard page, or not mapped yet (initial stack)
-      start = Immix::OS.lowest_mapped(stop, fiber.@stack.pointer.address &+ Immix::OS.page_size)
-      top = Pointer(UInt64).new(start)
-      while top.address < stop && top.value == 0
-        top += 1
+    # Scans the stack of a fiber that was running on a thread lost in a `fork`.
+    # Its stack pointer is unknown, so the stack starts at its lowest non-zero
+    # word (searched once: the stack doesn't change anymore).
+    private def self.push_lost_fiber(fiber : Fiber) : Nil
+      context = pointerof(fiber.@context)
+      if context.value.stack_top.null?
+        stop = fiber.@stack.bottom.address
+        # the lowest page is a guard page, or not mapped yet (initial stack)
+        start = Immix::OS.lowest_mapped(stop, fiber.@stack.pointer.address &+ Immix::OS.page_size)
+        top = Pointer(UInt64).new(start)
+        while top.address < stop && top.value == 0
+          top += 1
+        end
+        context.value.stack_top = top.as(Void*)
       end
-      context.value.stack_top = top.as(Void*)
+      fiber.push_gc_roots
     end
-    fiber.push_gc_roots
-  end
+  {% end %}
 
   # Enables GC collections; must be called as many times as `GC.disable`.
   def self.enable : Nil
@@ -279,7 +291,14 @@ module GC
       obtained_from_os_bytes: Immix::OS.obtained_from_os_bytes)
   end
 
-  {% unless flag?(:wasm32) %}
+  {% if flag?(:win32) %}
+    # :nodoc:
+    def self.beginthreadex(security : Void*, stack_size : LibC::UInt, start_address : Void* -> LibC::UInt, arglist : Void*, initflag : LibC::UInt, thrdaddr : LibC::UInt*) : LibC::HANDLE
+      handle = Immix::Threads.create(security, stack_size, start_address, arglist, initflag, thrdaddr)
+      raise RuntimeError.from_errno("_beginthreadex") if handle.null?
+      handle.as(LibC::HANDLE)
+    end
+  {% else %}
     # :nodoc:
     def self.pthread_create(thread : LibC::PthreadT*, attr : LibC::PthreadAttrT*, start : Void* -> Void*, arg : Void*)
       Immix::Threads.create(thread, attr, start, arg)
@@ -358,9 +377,7 @@ module GC
   def self.push_stack(stack_top, stack_bottom)
     # a suspended fiber's stack is stable while the world is stopped, so
     # with parallel markers it is pushed and scanned in parallel
-    # (`GC_LAZY_ROOTS`)
-    Immix::Heap.scan_root_range(stack_top.as(UInt8*), stack_bottom.as(UInt8*),
-      Immix::Heap::LAZY_ROOT_FIBER_STACK)
+    Immix::Heap.scan_root_range(stack_top.as(UInt8*), stack_bottom.as(UInt8*))
   end
 
   # A list that a collection can walk at any time.
@@ -412,7 +429,7 @@ module GC
     Immix::Threads.unlock
   end
 
-  {% if flag?(:unix) %}
+  {% if Immix::Threads.has_constant?(:SIG_SUSPEND) %}
     # :nodoc:
     def self.sig_suspend : Signal
       Signal.new(Immix::Threads::SIG_SUSPEND)

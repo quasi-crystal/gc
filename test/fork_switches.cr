@@ -17,7 +17,7 @@ end
 
 ROUNDS = 40
 
-{% if GC.has_constant?(:Immix) && !flag?(:without_mt) && (!flag?(:preview_mt) || flag?(:execution_context)) %}
+{% if GC.has_constant?(:Immix) && flag?(:unix) && !flag?(:without_mt) && (!flag?(:preview_mt) || flag?(:execution_context)) %}
   FIBERS = 16
   # inverted (hidden) addresses of the variables that hold the lists
   SLOTS = StaticArray(UInt64, FIBERS).new(0_u64)

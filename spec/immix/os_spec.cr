@@ -1,3 +1,6 @@
+# Control groups.
+{% skip_file unless flag?(:linux) %}
+
 require "../spec_helper"
 
 private def quota(content : String) : UInt64

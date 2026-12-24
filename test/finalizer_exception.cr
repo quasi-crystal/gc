@@ -1,5 +1,9 @@
 IMMIX = {{ GC.has_constant?(:Immix) }}
 
+MAIN = Thread.current
+
+# Any thread may run it, Crystal's monitor thread too, but only the main thread
+# expects the exception.
 class RaisingFinalizer
   @@count = 0
 
@@ -8,6 +12,7 @@ class RaisingFinalizer
   end
 
   def finalize
+    return unless Thread.current.same?(MAIN)
     @@count += 1
     raise "expected finalizer failure"
   end
@@ -84,9 +89,12 @@ all_ok = true
 raised = true
 {% if GC.has_constant?(:Immix) %}
   raised = false
-  make_raising
-  4.times do
-    raised |= collect_rescued
+  10.times do
+    make_raising
+    4.times do
+      raised |= collect_rescued
+      break if raised
+    end
     break if raised
   end
   raised &= RaisingFinalizer.count == 1

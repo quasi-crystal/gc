@@ -368,6 +368,9 @@ module GC::Immix
         @dirty_head = info(block).value.next
       else
         block = @clean_head &- 1
+        if OS::DECOMMITS && info(block).value.discarded?
+          return 0_u32 unless OS.recommit(block_address(block), BLOCK_SIZE.to_u64)
+        end
         @clean_head = info(block).value.next
       end
       inf = info(block)
@@ -400,7 +403,7 @@ module GC::Immix
       first = @high_water
       # grow to a multiple of BLOCK_GROWTH so commits fill huge pages
       # (block 0 is never used)
-      count = Math.min(BLOCK_GROWTH.to_u32 &- first % BLOCK_GROWTH, @max_blocks &- first)
+      count = Math.min(BLOCK_GROWTH.to_u32 &- first.unsafe_mod(BLOCK_GROWTH), @max_blocks &- first)
       return false if count == 0
       return false if limit != 0 && committed_bytes &+ (count.to_u64 << BLOCK_SHIFT) > limit
 
@@ -440,7 +443,7 @@ module GC::Immix
     private def discard(first : UInt32, stop : UInt32) : Nil
       return if first == stop
       return discard_pages(first, stop) if OS.page_size > BLOCK_SIZE
-      return if OS.discard(block_address(first), (stop &- first).to_u64 << BLOCK_SHIFT)
+      return if OS.decommit(block_address(first), (stop &- first).to_u64 << BLOCK_SHIFT)
       keep_dirty(first, stop)
     end
 
@@ -472,7 +475,7 @@ module GC::Immix
         address = block_address(block).address
         start = Immix.align_up(address &+ (hole[0].to_u64 << GRANULE_SHIFT), page)
         stop = Immix.align_down(address &+ (first.to_u64 << GRANULE_SHIFT), page)
-        OS.discard(Pointer(UInt8).new(start), stop &- start) if start < stop
+        OS.discard_contents(Pointer(UInt8).new(start), stop &- start) if start < stop
       end
     end
 
@@ -714,7 +717,7 @@ module GC::Immix
           discarded &+= 1
           empty &+= 1 if inf.value.state.free?
         end
-        if block % BLOCKS_PER_HUGE_PAGE == 0
+        if block.unsafe_mod(BLOCKS_PER_HUGE_PAGE) == 0
           advise_huge_page(block, discarded > 0 && empty < BLOCKS_PER_HUGE_PAGE)
           discarded = empty = 0
         end

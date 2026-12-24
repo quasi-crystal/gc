@@ -1,0 +1,116 @@
+# Runs the collector on systems that nobody here has. Only for ci/ branches:
+#   ci/ports*   the specs and tests (this file)
+#   ci/std*     the specs of the standard library
+#   ci/soak*    the tests again and again under stress, for an hour
+name: ports
+
+on:
+  push:
+    branches: ["ci/ports*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS arm64, os: macos-26, shard: 1/2 }
+          - { name: macOS arm64, os: macos-26, shard: 2/2 }
+          - { name: macOS x86_64, os: macos-26-intel, shard: 1/2 }
+          - { name: macOS x86_64, os: macos-26-intel, shard: 2/2 }
+          - { name: Windows x86_64, os: windows-2025-vs2026, shard: 1/3 }
+          - { name: Windows x86_64, os: windows-2025-vs2026, shard: 2/3 }
+          - { name: Windows x86_64, os: windows-2025-vs2026, shard: 3/3 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm, shard: 1/2 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm, shard: 2/2 }
+    name: ${{ matrix.name }} (${{ matrix.shard }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: "1.22.3"
+      - name: System
+        run: |
+          crystal --version
+          crystal env
+          uname -a
+      - name: First program with Boehm
+        run: crystal build test/registers.cr -o first && ./first
+      - name: First program with Gangue
+        id: first
+        timeout-minutes: 3
+        run: |
+          [ "$RUNNER_OS" = Windows ] && path="$(pwd -W)/src;" || path="$PWD/src:"
+          CRYSTAL_PATH="$path$(crystal env CRYSTAL_PATH)" crystal build -Dgc_debug test/registers.cr -o second
+          GC_DEBUG_STATS=1 ./second
+      - name: Specs of the core
+        if: ${{ !cancelled() && startsWith(matrix.shard, '1/') }}
+        timeout-minutes: 8
+        run: |
+          crystal build -o specs $(find spec -name '*_spec.cr')
+          ./specs
+      - name: Lock hand-over
+        if: ${{ !cancelled() && startsWith(matrix.shard, '1/') }}
+        timeout-minutes: 4
+        run: |
+          [ "$RUNNER_OS" = Windows ] && path="$(pwd -W)/src;" || path="$PWD/src:"
+          CRYSTAL_PATH="$path$(crystal env CRYSTAL_PATH)" crystal build test/lock_starvation.cr -o lock
+          for i in 1 2 3; do VERBOSE=1 ./lock; done
+      - name: Tests
+        if: ${{ !cancelled() && steps.first.outcome == 'success' }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_TIMEOUT: 900 # huge_objects under stress
+        run: |
+          python=$(command -v python3 || command -v python)
+          BUILD_DIR="$(mktemp -d)" "$python" test/ports/run.py
+
+  freebsd:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/2, 2/2]
+    name: FreeBSD x86_64 (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: vmactions/freebsd-vm@f0552d3b69211736abd97f02ff3d4674c56b73b1 # v1.5.5
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_TIMEOUT: 900
+        with:
+          release: "15"
+          envs: SHARD TEST_TIMEOUT
+          copyback: false
+          prepare: pkg install -y crystal python3 gdb
+          run: |
+            set -e
+            uname -a
+            crystal --version
+            crystal env
+            sysctl hw.ncpu hw.physmem
+            export BUILD_DIR=/tmp/gangue
+            mkdir -p $BUILD_DIR
+            crystal build test/registers.cr -o /tmp/first && /tmp/first
+            CRYSTAL_PATH="$PWD/src:$(crystal env CRYSTAL_PATH)" crystal build -Dgc_debug test/registers.cr -o /tmp/second
+            GC_DEBUG_STATS=1 timeout 60 /tmp/second
+            failed=0
+            crystal build -o /tmp/specs $(find spec -name '*_spec.cr')
+            timeout 300 /tmp/specs || failed=1
+            python3 test/ports/run.py || failed=1
+            exit $failed

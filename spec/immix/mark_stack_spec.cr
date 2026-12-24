@@ -91,22 +91,13 @@ describe GC::Immix::Markers do
   end
 
   it "keeps the shared state of the markers on cache lines of its own" do
-    polled_size = sizeof(GC::Immix::Markers::Polled)
-    pool_size = sizeof(GC::Immix::Markers::Pool)
-    counters_size = sizeof(GC::Immix::Markers::Counters)
-    polled_size.should eq(128)
-    pool_size.should eq(128)
-    counters_size.should eq(128)
-
     polled = GC::Immix::Markers.polled.address
     pool = GC::Immix::Markers.pool.address
     counters = GC::Immix::Markers.counters.address
-    polled.divisible_by?(128).should be_true
-    pool.divisible_by?(128).should be_true
-    counters.divisible_by?(128).should be_true
-    pool.should eq(polled + polled_size)
-    counters.should eq(pool + pool_size)
-    (pool + pool_size <= counters).should be_true
-    (counters + counters_size <= polled + 384).should be_true
+    {polled, pool, counters}.each(&.divisible_by?(128).should(be_true))
+    (polled + sizeof(GC::Immix::Markers::Polled)).should be <= pool
+    (pool + sizeof(GC::Immix::Markers::Pool)).should be <= counters
+    # the room for them, see `Markers.@@shared`
+    (counters + sizeof(GC::Immix::Markers::Counters)).should be <= polled + 384
   end
 end

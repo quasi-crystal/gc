@@ -7,9 +7,15 @@ require "c/sched"
 
 lib LibC
   fun alarm(seconds : UInt) : UInt
+  fun abort : NoReturn
 end
 
-SIG_BLOCK = 0
+SIG_BLOCK = {{ flag?(:linux) ? 0 : 1 }}
+
+# (After a failure, the old mask would be garbage, which can block what stops threads.)
+def set_mask(how : Int32, mask : LibC::SigsetT*, previous : LibC::SigsetT*) : Nil
+  LibC.abort unless LibC.pthread_sigmask(how, mask, previous) == 0
+end
 
 def block_signals(previous : LibC::SigsetT*) : Nil
   all = uninitialized LibC::SigsetT
@@ -19,13 +25,13 @@ def block_signals(previous : LibC::SigsetT*) : Nil
     LibC.sigdelset(pointerof(all), GC.sig_suspend)
     LibC.sigdelset(pointerof(all), GC.sig_resume)
   {% end %}
-  LibC.pthread_sigmask(SIG_BLOCK, pointerof(all), previous)
+  set_mask(SIG_BLOCK, pointerof(all), previous)
 end
 
 # Whether the other signals stay blocked.
 def sigterm_blocked? : Bool
   mask = uninitialized LibC::SigsetT
-  LibC.pthread_sigmask(SIG_BLOCK, nil, pointerof(mask))
+  set_mask(SIG_BLOCK, Pointer(LibC::SigsetT).null, pointerof(mask))
   LibC.sigismember(pointerof(mask), LibC::SIGTERM) == 1
 end
 
@@ -74,7 +80,7 @@ shared.value = Shared.new
 previous = uninitialized LibC::SigsetT
 block_signals(pointerof(previous))
 thread = Thread.new { work(shared) }
-LibC.pthread_sigmask(LibC::SIG_SETMASK, pointerof(previous), nil)
+set_mask(LibC::SIG_SETMASK, pointerof(previous), Pointer(LibC::SigsetT).null)
 collect_during(shared)
 thread.join
 report "inherited mask", shared
@@ -103,7 +109,7 @@ report "own mask", shared
     previous = uninitialized LibC::SigsetT
     block_signals(pointerof(previous))
     yield
-    LibC.pthread_sigmask(LibC::SIG_SETMASK, pointerof(previous), nil)
+    set_mask(LibC::SIG_SETMASK, pointerof(previous), Pointer(LibC::SigsetT).null)
   end
 
   done = Atomic(Bool).new(false)

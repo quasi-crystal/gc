@@ -14,7 +14,7 @@ def spin_until(& : -> Bool) : Bool
   start = Time.instant
   until yield
     return false if Time.instant - start > 10.seconds
-    LibC.sched_yield
+    Thread.yield
   end
   true
 end
@@ -195,7 +195,7 @@ class Slow
 
   def finalize
     @@started.add(1)
-    20.times { LibC.sched_yield }
+    20.times { Thread.yield }
     @@finished.add(1)
   end
 end

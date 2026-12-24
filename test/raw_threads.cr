@@ -6,9 +6,15 @@ require "c/sched"
 IMMIX = {{ GC.has_constant?(:Immix) }}
 
 lib LibGangueRawThreads
+  {% if flag?(:darwin) %}
+    alias Key = LibC::ULong
+  {% else %}
+    alias Key = LibC::UInt
+  {% end %}
+
   fun sleep(seconds : UInt32) : UInt32
-  fun pthread_key_create(key : UInt32*, destructor : Void* ->) : LibC::Int
-  fun pthread_setspecific(key : UInt32, value : Void*) : LibC::Int
+  fun pthread_key_create(key : Key*, destructor : Void* ->) : LibC::Int
+  fun pthread_setspecific(key : Key, value : Void*) : LibC::Int
 end
 
 struct StressState
@@ -81,7 +87,7 @@ end
 # Its destructor runs after the collector's, which was created earlier and has
 # unregistered the thread. The thread must not go on in its old hole then.
 module LateKey
-  @@key = 0_u32
+  @@key = LibGangueRawThreads::Key.new(0)
 
   def self.create : Nil
     LibGangueRawThreads.pthread_key_create(pointerof(@@key), ->(arg : Void*) {

@@ -16,10 +16,15 @@
 #   CRYSTAL_STDLIB=        the compiler's stdlib directory (default: the
 #                          compiler's own CRYSTAL_PATH). Set CRYSTAL and
 #                          CRYSTAL_STDLIB to benchmark with another compiler.
+#   BUILD_DIR=             where binaries, outputs and compiler caches go
+#                          (default: a directory per checkout in ${TMPDIR:-/tmp})
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-build="$root/bench/build"
-mkdir -p "$build"
+build=${BUILD_DIR:-${TMPDIR:-/tmp}/gangue$(printf %s "$root" | tr / -)/bench}
+mkdir -p "$build" || exit 1
+# compiler caches (Crystal's and quasicrystal's) go there too
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$build/cache}"
+export QUASI_CACHE_SIZE="${QUASI_CACHE_SIZE:-500M}"
 CRYSTAL=${CRYSTAL:-crystal}
 runs=${BENCH_RUNS:-3}
 flags=${BENCH_FLAGS:-}

@@ -1,0 +1,60 @@
+# The tests again and again, with random stress levels, for an hour.
+name: soak
+
+on:
+  push:
+    branches: ["ci/soak*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS arm64, os: macos-26 }
+          - { name: macOS x86_64, os: macos-26-intel }
+          - { name: Windows x86_64, os: windows-2025-vs2026 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: "1.22.3"
+      - name: Tests
+        env:
+          TEST_STRESS: "31"
+          TEST_TIMEOUT: 1800 # huge_objects under stress
+          SOAK: 3600
+        run: |
+          python=$(command -v python3 || command -v python)
+          BUILD_DIR="$(mktemp -d)" "$python" test/ports/run.py
+
+  freebsd:
+    name: FreeBSD x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: vmactions/freebsd-vm@f0552d3b69211736abd97f02ff3d4674c56b73b1 # v1.5.5
+        with:
+          release: "15"
+          copyback: false
+          prepare: pkg install -y crystal python3 gdb
+          run: |
+            mkdir -p /tmp/gangue
+            BUILD_DIR=/tmp/gangue TEST_STRESS=31 TEST_TIMEOUT=1800 SOAK=3600 python3 test/ports/run.py

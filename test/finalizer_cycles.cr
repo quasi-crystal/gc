@@ -5,8 +5,6 @@
 require "c/sys/resource"
 
 lib LibC
-  RLIMIT_AS = 9
-
   fun setrlimit(resource : Int, rlim : Rlimit*) : Int
 end
 
@@ -141,18 +139,19 @@ in_thread do
     b.node = nodes
   end
 end
-{% if GC.has_constant?(:Immix) %}
-  LibC.getrlimit(LibC::RLIMIT_AS, out limit)
+# (macOS doesn't enforce this limit.)
+{% if GC.has_constant?(:Immix) && !flag?(:darwin) %}
+  LibC.getrlimit(LibGCImmix::RLIMIT_AS, out limit)
   tight = limit
   # some room for the main thread's stack to grow
   tight.rlim_cur = LibC::RlimT.new(GC::Immix::OS.mapped_bytes + (256 << 10))
-  LibC.setrlimit(LibC::RLIMIT_AS, pointerof(tight))
+  LibC.setrlimit(LibGCImmix::RLIMIT_AS, pointerof(tight))
   GC.enable
   GC.collect
   # (a second collection, due to GC_STRESS, may have the memory)
   waiting = Events.count(400..415) == 0 || !ENV["GC_STRESS"]?.in?(nil, "0")
   waiting &&= Events.count(500..515) >= 8
-  LibC.setrlimit(LibC::RLIMIT_AS, pointerof(limit))
+  LibC.setrlimit(LibGCImmix::RLIMIT_AS, pointerof(limit))
   check "cycles wait for memory", waiting
 {% else %}
   GC.enable

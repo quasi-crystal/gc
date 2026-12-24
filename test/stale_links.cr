@@ -51,8 +51,9 @@ end
 
 # Ends the life of linked objects with the block, then reuses their memory for
 # objects of *reuse* bytes, holding plain numbers that look like pointers to a
-# dead object. Returns whether the numbers survive a collection.
-def survives?(size : Int32, count : Int32, reuse : Int32, & : Void* -> _) : Bool
+# dead object. Returns whether the numbers survive a collection, or nil if too little
+# of the memory was reused to tell (by chance: a stale word can keep all of it).
+def survives?(size : Int32, count : Int32, reuse : Int32, & : Void* -> _) : Bool?
   objects = linked(size, count)
   clear_stack
   GC.collect
@@ -75,14 +76,20 @@ def survives?(size : Int32, count : Int32, reuse : Int32, & : Void* -> _) : Bool
   clear_stack
   GC.collect
   intact = reused.all? { |object| (0...reuse // 8).all? { |i| object[i] == value ^ MASK } }
-  STDERR.puts "size #{size}: #{reused.size} of #{count} reused" if reused.size < Math.max(count // 8, 1)
-  intact && reused.size >= Math.max(count // 8, 1) && results.size == count
+  return false unless intact && results.size == count
+  true if reused.size >= Math.max(count // 8, 1)
 end
 
 # (Freed small objects are only reused by those of up to 128 bytes.)
 def test(label : String, size : Int32, count : Int32, & : Void* -> _) : Nil
   reuse = size <= 8192 ? Math.min(size, 64) : size
-  check(label, !IMMIX || survives?(size, count, reuse) { |object| yield object })
+  survived = IMMIX ? nil : true
+  5.times do
+    break unless survived.nil?
+    survived = survives?(size, count, reuse) { |object| yield object }
+  end
+  STDERR.puts "#{label}: hardly any memory was reused" if survived.nil?
+  check(label, survived == true)
 end
 
 def moves(label : String, from : Int32, to : Int32, count : Int32) : Nil
@@ -103,13 +110,20 @@ if ARGV.empty?
   moves("huge", 3 << 20, 40 << 20, 2)
 
   # Links in objects that weren't freed keep working.
-  weak = Array.new(200) { WeakRef.new(String.build(&.<<("dead"))) }
-  kept = Array.new(200) { WeakRef.new(TARGET) }
-  linked(64, 500).each { |object| GC.free(object.as(Void*)) } if IMMIX
-  clear_stack
-  GC.collect
-  check("other links cleared", weak.count(&.value.nil?) >= 180)
-  check("other links kept", kept.all? { |ref| ref.value.same?(TARGET) })
+  cleared = false
+  kept = true
+  5.times do
+    break if cleared # (by chance, a stale word keeps many of the strings)
+    dead = Array.new(200) { WeakRef.new(String.build(&.<<("dead"))) }
+    live = Array.new(200) { WeakRef.new(TARGET) }
+    linked(64, 500).each { |object| GC.free(object.as(Void*)) } if IMMIX
+    clear_stack
+    GC.collect
+    cleared = dead.count(&.value.nil?) >= 180
+    kept &&= live.all? { |ref| ref.value.same?(TARGET) }
+  end
+  check("other links cleared", cleared)
+  check("other links kept", kept)
 
   # A huge space with room for the objects, but not for the grown ones: these
   # move to the large object space.
