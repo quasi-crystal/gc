@@ -1,7 +1,7 @@
 module GC::Immix
   # Must match `shard.yml` (checked by a spec). Not read from there at compile
   # time, so that `src` also works without the rest of the shard.
-  VERSION = "0.1.0"
+  VERSION = "0.1.1"
 
   WORD_SIZE = 8
 

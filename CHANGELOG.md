@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (2026-12-25)
 
 - `GC.collect` returns free memory to the system at once (at most every 500 ms). Before, this took four calls.
 - Experimental support for Windows, macOS, FreeBSD, NetBSD, OpenBSD and DragonFly. The tests and the specs of Crystal's standard library pass on Windows (x86_64), macOS and FreeBSD (x86_64), the others have never been run: see the [README](README.md#other-systems).

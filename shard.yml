@@ -1,7 +1,7 @@
 # The shard is named "gc" so the prelude's require "gc"
 # picks up this shard without additional configuration
 name: gc
-version: 0.1.0
+version: 0.1.1
 
 authors:
   - David Keller <davidkeller@tuta.io>
